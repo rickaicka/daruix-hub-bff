@@ -140,10 +140,16 @@ class SupplierWrite(serializers.ModelSerializer):
 
     class Meta:
         model = Supplier
-        fields = SUPPLIER_FIELDS + ("active", "address", "notes", "portal_profile", "trade_name",
+        fields = SUPPLIER_FIELDS + ("rg", "active", "address", "notes", "portal_profile", "trade_name",
                                    "business_segment", "website", "payment_terms", "delivery_terms", "payment_score", "status", "evaluation")
         read_only_fields = ("status", "evaluation")
-        extra_kwargs = {"name": {"max_length": 255}}
+        extra_kwargs = {"name": {"max_length": 255}, "contact": {"required": True, "allow_blank": False}}
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        if not attrs.get("contact", getattr(self.instance, "contact", "")).strip():
+            raise serializers.ValidationError({"contact": "Informe o contato do fornecedor."})
+        return attrs
 
     def validate_portal_profile(self, profile):
         if profile is not None and (

@@ -38,8 +38,19 @@ def _deliver(revision_id, actor_id, action):
         title = 'RM aprovada' if action == 'approve' else 'RM reprovada'
     else:
         return
-    publish(module='obras', event=event, recipients=recipients,
-            title=title, message=rev.requisition.number,
-            route='/hub/obras/requisicao-materiais', resource_type='material_requisition',
-            resource_id=resource_id, payload={'revision_id': revision_id},
-            actor=actor_id, key=f'rm:{resource_id}:{revision_id}:{action}')
+    publish(
+        module='obras',
+        event=event,
+        recipients=recipients,
+        title=title,
+        message=rev.requisition.number,
+        route=(
+            '/hub/gestao-administrativa/'
+            f'requisicao-materiais?rm={revision_id}'
+        ),
+        resource_type='material_requisition',
+        resource_id=resource_id,
+        payload={'revision_id': revision_id},
+        actor=actor_id,
+        key=f'rm:{resource_id}:{revision_id}:{action}',
+    )

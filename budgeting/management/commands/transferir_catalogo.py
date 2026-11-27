@@ -9,7 +9,6 @@ from django.db import DatabaseError, connection, transaction
 from budgeting.models import (
     MaterialGroup,
     ServiceComposition,
-    ServiceCompositionGroup,
     ServiceCompositionItem,
     ServiceCompositionVersion,
     Supply,
@@ -20,7 +19,6 @@ from budgeting.models import (
 MODELS = {
     "unidades": UnitMeasure,
     "grupos_insumo": MaterialGroup,
-    "grupos_composicao": ServiceCompositionGroup,
     "insumos": Supply,
     "composicoes": ServiceComposition,
     "versoes": ServiceCompositionVersion,
@@ -28,9 +26,7 @@ MODELS = {
 }
 
 REFERENCES = {
-    "grupos_composicao": {"parent_id": "grupos_composicao"},
     "insumos": {"unit_measure_id": "unidades", "material_group_id": "grupos_insumo"},
-    "composicoes": {"group_id": "grupos_composicao"},
     "versoes": {"composition_id": "composicoes"},
     "itens": {
         "version_id": "versoes",
@@ -42,9 +38,8 @@ REFERENCES = {
 KEYS = {
     "unidades": ("legacy_id",),
     "grupos_insumo": ("legacy_id", "nome"),
-    "grupos_composicao": ("parent_id", "code"),
     "insumos": ("origin", "description", "supply_type", "unit", "unit_measure_id"),
-    "composicoes": ("origin", "code", "name", "group_id"),
+    "composicoes": ("origin", "code", "name"),
     "versoes": ("composition_id", "number"),
     "itens": ("version_id", "position"),
 }
@@ -92,25 +87,12 @@ def identity(section, data, occurrences):
     return key
 
 
-def ordered_groups(rows):
-    pending = dict(rows)
-    emitted = set()
-    while pending:
-        ready = [
-            pk for pk, data in pending.items()
-            if data["parent_id"] is None or data["parent_id"] in emitted
-        ]
-        if not ready:
-            raise CommandError("A hierarquia de grupos contém um ciclo ou um pai ausente.")
-        for pk in ready:
-            yield pk, pending.pop(pk)
-            emitted.add(pk)
-
-
 def decode(payload):
     if not isinstance(payload, dict) or payload.get("format") != FORMAT:
         raise CommandError("Formato de catálogo incompatível.")
     sections = payload.get("catalogo")
+    if isinstance(sections, dict) and "grupos_composicao" in sections:
+        sections = {key: value for key, value in sections.items() if key != "grupos_composicao"}
     if not isinstance(sections, dict) or sections.keys() != MODELS.keys():
         raise CommandError("O arquivo não contém as seções esperadas.")
 
@@ -129,6 +111,8 @@ def decode(payload):
             if type(pk) is not int or pk <= 0 or pk in result:
                 raise CommandError(f"{section}: ID de origem inválido ou duplicado.")
             values = row.get("fields")
+            if section == "composicoes" and isinstance(values, dict) and "group_id" in values:
+                values = {key: value for key, value in values.items() if key != "group_id"}
             if not isinstance(values, dict) or values.keys() != expected:
                 raise CommandError(f"{section}: campos incompatíveis com o BFF atual.")
             result[pk] = {
@@ -232,9 +216,7 @@ class Command(BaseCommand):
         creates = []
         counts = Counter()
         iterable = rows.items()
-        if section == "grupos_composicao":
-            iterable = ordered_groups(iterable)
-        elif section == "itens":
+        if section == "itens":
             iterable = sorted(iterable, key=lambda pair: (pair[1]["position"], pair[0]))
 
         for source_pk, raw in iterable:
@@ -267,12 +249,7 @@ class Command(BaseCommand):
 
             if obj is None:
                 obj = model(**data)
-                if section == "grupos_composicao":
-                    # O ID do grupo é necessário antes de importar seus filhos.
-                    obj.save(force_insert=True)
-                    mapping[source_pk] = obj.pk
-                else:
-                    creates.append((source_pk, obj))
+                creates.append((source_pk, obj))
                 counts["criados"] += 1
                 continue
 

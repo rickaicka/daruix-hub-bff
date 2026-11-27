@@ -7,7 +7,10 @@ from rest_framework.routers import SimpleRouter
 from .views import MapView, SupplierRegistryView, SupplierView, PurchaseOrderDeliveryView
 from .tender import TenderView
 
+from .labor_contracts import LaborContractView
+
 router = SimpleRouter()
+router.register("labor-contracts", LaborContractView, basename="labor-contract")
 router.register("suppliers", SupplierView, basename="quotation-supplier")
 router.register("supplier-registry", SupplierRegistryView, basename="supplier-registry")
 router.register("tenders", TenderView, basename="quotation-tender")

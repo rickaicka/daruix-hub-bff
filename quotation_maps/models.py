@@ -2,6 +2,7 @@ from django.db import models
 
 
 class Supplier(models.Model):
+    rg = models.CharField(max_length=40, blank=True, default="")
     """Cadastro comercial importado do Access, independente de conta de acesso."""
 
     portal_profile = models.OneToOneField(
@@ -52,6 +53,7 @@ class QuotationMap(models.Model):
 
 
 class PurchaseOrder(models.Model):
+    labor_contract = models.ForeignKey("LaborContract", null=True, blank=True, on_delete=models.PROTECT, related_name="orders")
     # Identificador comercial exclusivo do Hub; não equivale à sequência legada.
     code = models.CharField(max_length=40, unique=True)
     quotation_map = models.ForeignKey(QuotationMap, on_delete=models.PROTECT, related_name="orders")
@@ -112,4 +114,20 @@ class TenderOutcomeNotification(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=["quotation", "supplier"], name="unique_tender_outcome_notification"),
+        ]
+
+
+class LaborContract(models.Model):
+    proposal = models.ForeignKey("commercial.Proposal", on_delete=models.PROTECT)
+    supplier = models.ForeignKey(Supplier, on_delete=models.PROTECT)
+    number = models.TextField()
+    service = models.CharField(max_length=180)
+    scope = models.TextField(blank=True)
+    initial_amount = models.DecimalField(max_digits=18, decimal_places=2)
+    adjustments = models.JSONField(default=list, blank=True)
+    version = models.PositiveIntegerField(default=1)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["proposal", "number"], name="labor_contract_pc_number"),
         ]
