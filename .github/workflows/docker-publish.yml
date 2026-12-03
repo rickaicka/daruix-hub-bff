@@ -21,6 +21,8 @@ env:
 
 jobs:
   build-and-push:
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     name: Build e publicacao GHCR
     runs-on: ubuntu-latest
     permissions:
@@ -51,6 +53,7 @@ jobs:
             type=sha,prefix=sha-
 
       - name: Build e push
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -89,50 +92,69 @@ jobs:
           # Fingerprint ED25519 confirmado no console da VPS em 18/11/2026.
           # A chave obtida pela rede só é aceita se corresponder a ele.
           expected='SHA256:5PMmoD2uW6V406XLTnVtACa6236J5qTZSN38pba4uk0'
-          ssh-keyscan -T 10 -p "$VPS_PORT" -t ed25519 "$VPS_HOST" \
-            2>/dev/null > "$HOME/.ssh/known_hosts"
-          test -s "$HOME/.ssh/known_hosts" || {
-            echo '::error::Nao foi possivel obter a chave ED25519 da VPS.'
-            exit 1
-          }
-          actual="$(ssh-keygen -lf "$HOME/.ssh/known_hosts" -E sha256 | awk 'NR==1 {print $2}')"
-          if [[ "$actual" != "$expected" ]]; then
-            echo "::error::Identidade SSH da VPS diferente da chave verificada. Recebida: $actual"
-            exit 1
-          fi
+          ssh-keyscan -T 10 -p "$VPS_PORT" -t ed25519 "$VPS_HOST" > "$RUNNER_TEMP/vps.scan" 2>/dev/null
+          pins="$RUNNER_TEMP/daruix_known_hosts"
+          : > "$pins"
+          while read -r host keytype key rest; do
+            [[ "$keytype" == ssh-ed25519 ]] || continue
+            printf '%s %s\n' "$keytype" "$key" > "$RUNNER_TEMP/vps.pub"
+            actual="$(ssh-keygen -lf "$RUNNER_TEMP/vps.pub" -E sha256 | awk '{print $2}')"
+            if [[ "$actual" == "$expected" ]]; then
+              printf 'daruix-production %s %s\n' "$keytype" "$key" > "$pins"
+              break
+            fi
+          done < "$RUNNER_TEMP/vps.scan"
+          test -s "$pins" || { echo '::error::Fingerprint da VPS divergente ou indisponivel.'; exit 1; }
           echo 'Identidade SSH da VPS verificada.'
 
       - name: Deploy via SSH
         env:
+          IMAGE_DIGEST: ${{ needs.build-and-push.outputs.digest }}
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_PORT: ${{ vars.VPS_PORT || '22' }}
         run: |
           set -euo pipefail
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
           ssh -i "$HOME/.ssh/deploy_key" -p "$VPS_PORT" \
             -o IdentitiesOnly=yes \
             -o BatchMode=yes \
             -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+            -o HostKeyAlias=daruix-production \
+            -o HostKeyAlgorithms=ssh-ed25519 \
+            -o UserKnownHostsFile="$RUNNER_TEMP/daruix_known_hosts" \
             -o ConnectTimeout=15 \
             -o ServerAliveInterval=15 \
             -o ServerAliveCountMax=3 \
-            "$VPS_USER@$VPS_HOST" 'bash -se' <<'REMOTE'
+            "$VPS_USER@$VPS_HOST" "bash -se -- $IMAGE_DIGEST $GITHUB_SHA" <<'REMOTE'
           set -euo pipefail
           cd /opt/daruix-hub
 
-          docker compose -f compose.yml -f compose.source.yml pull bff
+          ref="ghcr.io/rickaicka/daruix-hub-bff@$1"
+          expected="$2"
+          echo "Host=$(hostname) commit=$expected imagem=$ref"
+          override="$(mktemp)"
+          trap 'rm -f "$override"' EXIT
+          printf 'services:\n  bff:\n    image: "%s"\n' "$ref" > "$override"
+          compose=(docker compose -f compose.yml -f compose.source.yml -f "$override")
+          "${compose[@]}" pull bff
+          revision="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$ref")"
+          [[ "$revision" == "$expected" ]] || { echo "Revisão inesperada: $revision"; exit 1; }
+          expected_id="$(docker image inspect -f '{{.Id}}' "$ref")"
           echo 'Conferindo e aplicando migrations pendentes na VPS...'
-          docker compose -f compose.yml -f compose.source.yml run --rm -T --no-deps \
+          "${compose[@]}" run --rm -T --no-deps \
             --entrypoint python bff manage.py migrate --noinput
-          docker compose -f compose.yml -f compose.source.yml up -d --no-deps --force-recreate bff
+          "${compose[@]}" up -d --no-build --no-deps --force-recreate bff
 
           echo 'Aguardando healthcheck...'
           for i in $(seq 1 30); do
             status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' daruix-hub-bff)"
             case "$status" in
               healthy)
-                echo 'BFF atualizado e saudavel'
+                actual_id="$(docker inspect -f '{{.Image}}' daruix-hub-bff)"
+                [[ "$actual_id" == "$expected_id" ]] || { echo "Container usa outra imagem: $actual_id"; exit 1; }
+                docker exec daruix-hub-bff python manage.py shell -c "from django.urls import resolve; action = resolve('/api/memorando-remessas/memorandos/fornecedores/').func.actions.get('get'); print('Rota fornecedores:', action); raise SystemExit(0 if action == 'active_suppliers' else 1)"
+                echo "BFF saudável no commit $revision"
                 exit 0
                 ;;
               unhealthy|none)
