@@ -122,6 +122,9 @@ jobs:
           cd /opt/daruix-hub
 
           docker compose -f compose.yml -f compose.source.yml pull bff
+          echo 'Conferindo e aplicando migrations pendentes na VPS...'
+          docker compose -f compose.yml -f compose.source.yml run --rm -T --no-deps \
+            --entrypoint python bff manage.py migrate --noinput
           docker compose -f compose.yml -f compose.source.yml up -d --no-deps --force-recreate bff
 
           echo 'Aguardando healthcheck...'

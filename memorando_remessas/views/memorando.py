@@ -208,7 +208,7 @@ class ShipmentMemoViewSet(ModelViewSet):
                 HasShipmentMemoViewPermission
             )
 
-        elif self.action == "read_invoice_file":
+        elif self.action in ("read_invoice_file", "active_suppliers"):
             permission_classes.append(HasShipmentMemoCreatePermission)
 
         elif self.action == "create":
@@ -280,10 +280,41 @@ class ShipmentMemoViewSet(ModelViewSet):
                 ShipmentMemoInvoice.objects.create(memo=memo, **item)
         return Response(InvoiceSerializer(memo.invoices.all(), many=True).data)
 
+    @action(detail=False, methods=['get'], url_path='fornecedores')
+    def active_suppliers(self, request):
+        from django.db.models import Q
+        from quotation_maps.models import Supplier
+
+        term = request.query_params.get('search', '').strip()
+        names = (Supplier.objects.filter(active=True)
+                 .exclude(name='')
+                 .filter(Q(name__icontains=term) | Q(trade_name__icontains=term))
+                 .order_by('name').values_list('name', flat=True).distinct()[:8])
+        return Response({'names': list(names)})
+
     @action(detail=True, methods=['get'], url_path='imprimir')
     def print_memo(self, request, pk=None):
         memo = self.get_object()
         content = generate_shipment_memo_pdf(shipment_memo=memo)
+        if 'pagina' in request.query_params:
+            import base64
+            from io import BytesIO
+            import pypdfium2 as pdfium
+
+            try:
+                number = int(request.query_params['pagina'])
+            except ValueError:
+                return Response({'detail': 'Página inválida.'}, status=400)
+            with pdfium.PdfDocument(content) as document:
+                total = len(document)
+                if not 1 <= number <= total:
+                    return Response({'detail': 'Página inexistente.'}, status=400)
+                page = document[number - 1]
+                bitmap = page.render(scale=1.75)
+                with BytesIO() as output:
+                    bitmap.to_pil().convert('RGB').save(output, format='PNG')
+                    image = base64.b64encode(output.getvalue()).decode('ascii')
+            return Response({'image': image, 'pages': total})
         response = HttpResponse(content, content_type='application/pdf')
         response['Content-Disposition'] = f'inline; filename="{memo.code or "memorando"}.pdf"'
         return response

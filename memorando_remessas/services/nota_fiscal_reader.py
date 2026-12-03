@@ -4,6 +4,7 @@ O resultado é uma sugestão para conferência humana; não valida situação fi
 """
 import os
 import re
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
 from defusedxml import ElementTree as ET
@@ -119,6 +120,15 @@ def _parse_ocr_text(text):
     return result
 
 
+def _issue_date(value):
+    try:
+        if '/' in value:
+            return datetime.strptime(value, '%d/%m/%Y').date().isoformat()
+        return date.fromisoformat(value).isoformat()
+    except ValueError:
+        return None
+
+
 def read_invoice(upload):
     name = upload.name.lower()
     if name.endswith('.xml'):
@@ -130,6 +140,7 @@ def read_invoice(upload):
         if ide is None or emit is None:
             raise ValueError('NF-e incompleta.')
         return {
+            'issue_date': _issue_date((_value(ide, 'n:dhEmi') or _value(ide, 'n:dEmi'))[:10]),
             'number': _value(ide, 'n:nNF'),
             'series': _value(ide, 'n:serie'),
             'issuer_name': _value(emit, 'n:xNome'),
@@ -141,10 +152,17 @@ def read_invoice(upload):
             'warnings': ['Confira a autorização e situação fiscal da nota.'],
         }
     if name.endswith('.pdf'):
-        return _read_pdf(upload)
-    if not name.endswith(('.png', '.jpg', '.jpeg', '.webp')):
+        result = _read_pdf(upload)
+    elif not name.endswith(('.png', '.jpg', '.jpeg', '.webp')):
         raise ValueError('Formato não suportado. Envie XML, PDF, JPG, PNG ou WEBP.')
-    return _read_image(upload)
+    else:
+        result = _read_image(upload)
+    match = re.search(
+        r'\b(?:data(?:\s+e\s+hora)?\s+(?:d[ae]\s+)?emiss[ãa]o|emitida\s+em)\s*[:\-]?\s*(\d{2}/\d{2}/\d{4})\b',
+        result.get('raw_text') or '', re.I,
+    )
+    result['issue_date'] = _issue_date(match[1]) if match else None
+    return result
 
 
 def _parse_fiscal_pdf_layout(text):

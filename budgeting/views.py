@@ -1563,6 +1563,13 @@ class ServiceCompositionViewSet(
             ServiceCompositionReadSerializer,
         )
 
+    @action(detail=False, methods=("get",), pagination_class=SupplyPagination)
+    def listing(self, request):
+        queryset = self.filter_queryset(self.get_queryset()).prefetch_related(None)
+        rows = queryset.values("id", "code", "name", "origin")
+        page = self.paginate_queryset(rows)
+        return self.get_paginated_response(page)
+
     @action(
         detail=True,
         methods=("post",),

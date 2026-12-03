@@ -5,6 +5,7 @@ class ShipmentMemoInvoice(models.Model):
     """Nota fiscal recebida, vinculada a um memorando."""
     memo = models.ForeignKey('memorando_remessas.ShipmentMemo', on_delete=models.CASCADE, related_name='invoices')
     number = models.CharField(max_length=30)
+    issue_date = models.DateField(null=True, blank=True)
     series = models.CharField(max_length=12, blank=True, default='')
     issuer_name = models.CharField(max_length=255, blank=True, default='')
     trade_name = models.CharField(max_length=255, blank=True, default='')
