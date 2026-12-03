@@ -286,10 +286,13 @@ class ShipmentMemoViewSet(ModelViewSet):
         from quotation_maps.models import Supplier
 
         term = request.query_params.get('search', '').strip()
-        names = (Supplier.objects.filter(active=True)
-                 .exclude(name='')
-                 .filter(Q(name__icontains=term) | Q(trade_name__icontains=term))
-                 .order_by('name').values_list('name', flat=True).distinct()[:8])
+        matches = Supplier.objects.filter(active=True).exclude(name='').filter(
+            Q(name__icontains=term) | Q(trade_name__icontains=term)
+        )
+        if request.query_params.get('detalhes') == '1':
+            rows = matches.order_by('name', 'id').values('id', 'name', 'trade_name', 'document')[:8]
+            return Response({'suppliers': list(rows)})
+        names = matches.order_by('name').values_list('name', flat=True).distinct()[:8]
         return Response({'names': list(names)})
 
     @action(detail=True, methods=['get'], url_path='imprimir')

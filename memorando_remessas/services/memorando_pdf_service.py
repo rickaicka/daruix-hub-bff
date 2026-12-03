@@ -182,7 +182,7 @@ def _draw_header(pdf: canvas.Canvas, shipment_memo: ShipmentMemo, page_width: fl
 
 
 def _draw_species_finality(pdf: canvas.Canvas, start_y: float, usable_width: float) -> float:
-    left = 18 * mm
+    left = TABLE_MARGIN
     species_w = 78 * mm
     finality_w = usable_width - species_w
     header_h = 6 * mm
@@ -207,7 +207,7 @@ def _draw_species_finality(pdf: canvas.Canvas, start_y: float, usable_width: flo
 
 
 TABLE_HEADERS = ["Doc. N°", "Descrição", "Rev."]
-TABLE_COL_WIDTHS = [32 * mm, 119 * mm, 15 * mm]
+TABLE_MARGIN = 18 * mm
 TABLE_ROW_H = 5.8 * mm
 TABLE_HEADER_H = 6.5 * mm
 TABLE_MAX_ROWS_FIRST_PAGE = 17
@@ -238,7 +238,10 @@ def _invoice_row(invoice) -> list[str]:
 
 
 def _draw_table(pdf: canvas.Canvas, shipment_memo: ShipmentMemo, page_width: float, page_height: float, start_y: float) -> float:
-    left = 18 * mm
+    left = TABLE_MARGIN
+    doc_width, revision_width = 32 * mm, 15 * mm
+    description_width = page_width - 2 * TABLE_MARGIN - doc_width - revision_width
+    col_widths = (doc_width, description_width, revision_width)
     rows = [_invoice_row(invoice) for invoice in shipment_memo.invoices.all()]
     row_index = 0
     current_y = start_y
@@ -248,7 +251,7 @@ def _draw_table(pdf: canvas.Canvas, shipment_memo: ShipmentMemo, page_width: flo
         if not first_page:
             pdf.showPage()
             current_y = _draw_header(pdf, shipment_memo, page_width, page_height)
-            current_y = _draw_species_finality(pdf, current_y, page_width - 36 * mm)
+            current_y = _draw_species_finality(pdf, current_y, page_width - 2 * TABLE_MARGIN)
         limit = TABLE_MAX_ROWS_FIRST_PAGE if first_page else TABLE_MAX_ROWS_NEXT_PAGE
         page_rows = rows[row_index: row_index + limit]
         while len(page_rows) < limit:
@@ -257,7 +260,7 @@ def _draw_table(pdf: canvas.Canvas, shipment_memo: ShipmentMemo, page_width: flo
         header_y = current_y
         x = left
         pdf.setFont(pdf._mr_fonts["heading_semibold"], 7.9)
-        for col, w in zip(TABLE_HEADERS, TABLE_COL_WIDTHS):
+        for col, w in zip(TABLE_HEADERS, col_widths):
             pdf.rect(x, header_y - TABLE_HEADER_H, w, TABLE_HEADER_H)
             pdf.drawCentredString(x + w / 2, header_y - TABLE_HEADER_H + 1.9 * mm, _fit_text(col, pdf._mr_fonts["heading_semibold"], 7.9, w - 2 * mm))
             x += w
@@ -266,7 +269,7 @@ def _draw_table(pdf: canvas.Canvas, shipment_memo: ShipmentMemo, page_width: flo
         pdf.setFont(pdf._mr_fonts["heading_bold"], 8)
         for row in page_rows:
             x = left
-            for idx, (cell, w) in enumerate(zip(row, TABLE_COL_WIDTHS)):
+            for idx, (cell, w) in enumerate(zip(row, col_widths)):
                 pdf.rect(x, y - TABLE_ROW_H, w, TABLE_ROW_H)
                 if idx == 0:
                     pdf.setFont(pdf._mr_fonts["heading_bold"], 8)
@@ -400,7 +403,7 @@ def generate_shipment_memo_pdf(*, shipment_memo: ShipmentMemo, generated_by=None
         page_width, page_height = A4
 
         start_y = _draw_header(pdf, shipment_memo, page_width, page_height)
-        start_y = _draw_species_finality(pdf, start_y, page_width - 36 * mm)
+        start_y = _draw_species_finality(pdf, start_y, page_width - 2 * TABLE_MARGIN)
         end_table_y = _draw_table(pdf, shipment_memo, page_width, page_height, start_y)
         # signature block only on last page
         min_sig_y = 56 * mm
