@@ -127,45 +127,47 @@ jobs:
             -o ServerAliveInterval=15 \
             -o ServerAliveCountMax=3 \
             "$VPS_USER@$VPS_HOST" "bash -se -- $IMAGE_DIGEST $GITHUB_SHA" <<'REMOTE'
-          set -euo pipefail
-          cd /opt/daruix-hub
+          {
+            set -euo pipefail
+            cd /opt/daruix-hub
 
-          ref="ghcr.io/rickaicka/daruix-hub-bff@$1"
-          expected="$2"
-          echo "Host=$(hostname) commit=$expected imagem=$ref"
-          override="$(mktemp)"
-          trap 'rm -f "$override"' EXIT
-          printf 'services:\n  bff:\n    image: "%s"\n' "$ref" > "$override"
-          compose=(docker compose -f compose.yml -f compose.source.yml -f "$override")
-          "${compose[@]}" pull bff
-          revision="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$ref")"
-          [[ "$revision" == "$expected" ]] || { echo "Revisão inesperada: $revision"; exit 1; }
-          expected_id="$(docker image inspect -f '{{.Id}}' "$ref")"
-          echo 'Conferindo e aplicando migrations pendentes na VPS...'
-          "${compose[@]}" run --rm -T --no-deps \
-            --entrypoint python bff manage.py migrate --noinput
-          "${compose[@]}" up -d --no-build --no-deps --force-recreate bff
+            ref="ghcr.io/rickaicka/daruix-hub-bff@$1"
+            expected="$2"
+            echo "Host=$(hostname) commit=$expected imagem=$ref"
+            override="$(mktemp)"
+            trap 'rm -f "$override"' EXIT
+            printf 'services:\n  bff:\n    image: "%s"\n' "$ref" > "$override"
+            compose=(docker compose -f compose.yml -f compose.source.yml -f "$override")
+            "${compose[@]}" pull bff
+            revision="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$ref")"
+            [[ "$revision" == "$expected" ]] || { echo "Revisão inesperada: $revision"; exit 1; }
+            expected_id="$(docker image inspect -f '{{.Id}}' "$ref")"
+            echo 'Conferindo e aplicando migrations pendentes na VPS...'
+            "${compose[@]}" run --rm -T --no-deps \
+              --entrypoint python bff manage.py migrate --noinput
+            "${compose[@]}" up -d --no-build --no-deps --force-recreate bff
 
-          echo 'Aguardando healthcheck...'
-          for i in $(seq 1 30); do
-            status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' daruix-hub-bff)"
-            case "$status" in
-              healthy)
-                actual_id="$(docker inspect -f '{{.Image}}' daruix-hub-bff)"
-                [[ "$actual_id" == "$expected_id" ]] || { echo "Container usa outra imagem: $actual_id"; exit 1; }
-                docker exec daruix-hub-bff python manage.py shell -c "from django.urls import resolve; action = resolve('/api/memorando-remessas/memorandos/fornecedores/').func.actions.get('get'); print('Rota fornecedores:', action); raise SystemExit(0 if action == 'active_suppliers' else 1)"
-                echo "BFF saudável no commit $revision"
-                exit 0
-                ;;
-              unhealthy|none)
-                echo "Healthcheck invalido: $status"
-                docker logs --tail=80 daruix-hub-bff
-                exit 1
-                ;;
-            esac
-            sleep 5
-          done
-          echo 'Timeout aguardando healthcheck'
-          docker logs --tail=80 daruix-hub-bff
-          exit 1
+            echo 'Aguardando healthcheck...'
+            for i in $(seq 1 30); do
+              status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' daruix-hub-bff)"
+              case "$status" in
+                healthy)
+                  actual_id="$(docker inspect -f '{{.Image}}' daruix-hub-bff)"
+                  [[ "$actual_id" == "$expected_id" ]] || { echo "Container usa outra imagem: $actual_id"; exit 1; }
+                  docker exec daruix-hub-bff python manage.py shell -c "from django.urls import resolve; action = resolve('/api/memorando-remessas/memorandos/fornecedores/').func.actions.get('get'); print('Rota fornecedores:', action); raise SystemExit(0 if action == 'active_suppliers' else 1)"
+                  echo "BFF saudável no commit $revision"
+                  exit 0
+                  ;;
+                unhealthy|none)
+                  echo "Healthcheck invalido: $status"
+                  docker logs --tail=80 daruix-hub-bff
+                  exit 1
+                  ;;
+              esac
+              sleep 5
+            done
+            echo 'Timeout aguardando healthcheck'
+            docker logs --tail=80 daruix-hub-bff
+            exit 1
+          } </dev/null
           REMOTE
