@@ -7,21 +7,12 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 
-from .models import QuotationMap, Supplier, TenderBid
+from .models import QuotationMap, TenderBid
 from .serializers import TenderBidWrite
 from .views import Conflict, Pagination, validate_quotes
 from .invitations import close_expired_tenders
 from .invite_access import InvitationAuthentication, InvitationOnly
 from .quote_sync import merge_supplier_bid
-
-
-def supplier_for(user):
-    if not user.is_authenticated or not user.is_active or user.user_type != "FORNECEDOR":
-        raise PermissionDenied("Acesso exclusivo de fornecedores vinculados.")
-    supplier = Supplier.objects.filter(active=True, portal_profile__user=user, portal_profile__is_active=True).first()
-    if supplier is None:
-        raise PermissionDenied("Sua conta precisa estar vinculada ao cadastro de fornecedor.")
-    return supplier
 
 
 class TenderView(viewsets.GenericViewSet):
@@ -64,13 +55,13 @@ class TenderView(viewsets.GenericViewSet):
                     own_offer=own_offer)
 
     def list(self, request):
-        supplier = supplier_for(request.user)
+        supplier = request.auth.supplier
         close_expired_tenders()
         page = self.paginate_queryset(self._visible(supplier))
         return self.get_paginated_response([self._header(quotation) for quotation in page])
 
     def retrieve(self, request, pk=None):
-        supplier = supplier_for(request.user)
+        supplier = request.auth.supplier
         close_expired_tenders()
         return Response(self._detail(get_object_or_404(self._visible(supplier), pk=pk), supplier))
 
@@ -84,7 +75,7 @@ class TenderView(viewsets.GenericViewSet):
     @action(detail=True, methods=["post"])
     @transaction.atomic
     def participate(self, request, pk=None):
-        supplier = supplier_for(request.user)
+        supplier = request.auth.supplier
         quotation = self._lock(pk, supplier)
         # Convite é criado pelo comprador na publicação; não há vagas públicas.
         if not quotation.tender_bids.filter(supplier=supplier).exists():
@@ -94,7 +85,7 @@ class TenderView(viewsets.GenericViewSet):
     @action(detail=True, methods=["put"])
     @transaction.atomic
     def bid(self, request, pk=None):
-        supplier = supplier_for(request.user)
+        supplier = request.auth.supplier
         quotation = self._lock(pk, supplier)
         participation = quotation.tender_bids.filter(supplier=supplier).first()
         if participation is None:

@@ -8,7 +8,7 @@ from rest_framework import authentication, exceptions, permissions, serializers,
 from rest_framework.decorators import api_view, authentication_classes, permission_classes, throttle_classes
 from rest_framework.response import Response
 from .models import TenderBid
-from accounts.services.permission_service import user_has_permission
+from django.contrib.auth.models import AnonymousUser
 
 DURATION = timedelta(hours=72)
 
@@ -50,16 +50,11 @@ class InvitationAuthentication(authentication.BaseAuthentication):
         token = header[len("Invitation "):].strip()
         if not token or len(token) > 256:
             raise exceptions.AuthenticationFailed("Credencial inválida.")
-        bid = (TenderBid.objects.select_related("quotation", "supplier", "supplier__portal_profile__user")
+        bid = (TenderBid.objects.select_related("quotation", "supplier")
                .filter(access_token_hash=digest(token)).first())
         if bid is None or not is_valid(bid):
             raise exceptions.AuthenticationFailed("Convite expirado ou revogado.")
-        if bid.supplier.portal_profile is None or not bid.supplier.portal_profile.user.is_active:
-            raise exceptions.AuthenticationFailed("Fornecedor sem conta ativa.")
-        user = bid.supplier.portal_profile.user
-        if not user_has_permission(user, "reverse_auction.participate"):
-            raise exceptions.PermissionDenied("Sem permissão para participar do leilão reverso.")
-        return user, bid
+        return AnonymousUser(), bid
 
 
 class InvitationOnly(permissions.BasePermission):
@@ -67,7 +62,6 @@ class InvitationOnly(permissions.BasePermission):
         return bool(
             request.auth and isinstance(request.auth, TenderBid)
             and is_valid(request.auth)
-            and user_has_permission(request.user, "reverse_auction.participate")
         )
 
 
@@ -94,9 +88,6 @@ def login_invitation(request):
            .first())
     if bid is None or not is_valid(bid) or not check_password(values["password"], bid.temp_password_hash):
         raise exceptions.AuthenticationFailed("Convite inválido, encerrado ou expirado.")
-    user = bid.supplier.portal_profile.user if bid.supplier.portal_profile_id else None
-    if not user or not user_has_permission(user, "reverse_auction.participate"):
-        raise exceptions.PermissionDenied("Fornecedor sem permissão de participação.")
     # Um novo login revoga imediatamente o token da sessão anterior.
     token = secrets.token_urlsafe(40)
     bid.access_token_hash = digest(token)

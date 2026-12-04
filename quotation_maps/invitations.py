@@ -2,8 +2,6 @@
 import logging
 
 from django.conf import settings
-from django.contrib.auth import get_user_model
-from django.contrib.auth.tokens import default_token_generator
 from django.core.mail import EmailMultiAlternatives
 from django.template.loader import render_to_string
 from email.mime.image import MIMEImage
@@ -14,11 +12,8 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
-from django.utils.encoding import force_bytes
-from django.utils.http import urlsafe_base64_encode
 from rest_framework.exceptions import ValidationError
 
-from accounts.models import Supplier as PortalSupplier
 from .models import Supplier, TenderBid, QuotationMap
 
 logger = logging.getLogger(__name__)
@@ -33,90 +28,23 @@ def _api_url():
 
 
 
-def _assign_supplier_participation(user):
-    """Concede exclusivamente a permissão de participação ao perfil de fornecedor.
-
-    O backend utiliza permissão por grupo; não concede acesso a outras funções.
-    """
-    from accounts.models import UserGroup, Permission, GroupPermission
-    from accounts.services.permission_service import user_has_permission
-
-    if user.user_type != "FORNECEDOR" or not user.is_active:
-        raise ValidationError("A conta vinculada não é um fornecedor ativo.")
-    if user_has_permission(user, "reverse_auction.participate"):
-        return
-    if user.group_id:
-        raise ValidationError(
-            "A conta já pertence a outro grupo sem a permissão reverse_auction.participate. "
-            "Revise o grupo do fornecedor antes de enviar o convite."
-        )
-    group, _ = UserGroup.objects.get_or_create(
-        user_type="FORNECEDOR", name="LEILAO_REVERSO_TEMPORARIO",
-        defaults={"description": "Acesso restrito por convite a leilões reversos", "is_active": True},
-    )
-    permission, _ = Permission.objects.get_or_create(
-        code="reverse_auction.participate",
-        defaults={"module": "reverse_auction", "description": "Participar de leilão reverso por convite", "is_active": True},
-    )
-    GroupPermission.objects.get_or_create(
-        group=group, permission=permission, defaults={"is_active": True},
-    )
-    user.group = group
-    user.save(update_fields=["group"])
-
-
-def ensure_supplier_account(supplier):
-    """Criar somente contas de fornecedor; nunca vincular conta de outro tipo pelo e-mail."""
-    if supplier.portal_profile_id:
-        profile = supplier.portal_profile
-        if not profile.is_active or not profile.user.is_active or profile.user.user_type != "FORNECEDOR":
-            raise ValidationError(f"Conta do fornecedor {supplier.name} está inativa ou inválida.")
-        _assign_supplier_participation(profile.user)
-        return profile.user
-    email = supplier.email.strip().lower()
-    if not email:
-        raise ValidationError(f"Cadastre o e-mail do fornecedor {supplier.name} antes de publicar.")
-    try:
-        validate_email(email)
-    except DjangoValidationError:
-        raise ValidationError(f"E-mail inválido para o fornecedor {supplier.name}.")
-    User = get_user_model()
-    if User.objects.filter(email__iexact=email).exists():
-        raise ValidationError(f"O e-mail de {supplier.name} já pertence a uma conta. Vincule o perfil no Cadastro de Fornecedores.")
-    # Username estável e sem dados pessoais; senha criada exclusivamente pelo próprio fornecedor.
-    user = User(username=f"fornecedor_mc_{supplier.pk}", name=supplier.name[:150],
-                email=email, user_type="FORNECEDOR", is_active=True)
-    user.set_unusable_password()
-    user.save()
-    profile = PortalSupplier.objects.create(user=user, legal_name=supplier.name[:180],
-                                            trade_name=supplier.trade_name[:150] or None,
-                                            document=supplier.document[:20] or None)
-    supplier.portal_profile = profile
-    supplier.save(update_fields=["portal_profile"])
-    _assign_supplier_participation(user)
-    return user
-
-
 def invite_selected(quotation):
     """Reservar as vagas exclusivamente para os fornecedores escolhidos, dentro da transação."""
     ids = [int(q["supplier"]["id"]) for q in quotation.quotes]
     if not 4 <= len(ids) <= 6 or len(ids) != len(set(ids)):
         raise ValidationError("Selecione de 4 a 6 fornecedores distintos antes de publicar.")
-    suppliers = Supplier.objects.select_related("portal_profile__user").filter(pk__in=ids, active=True).in_bulk()
+    suppliers = Supplier.objects.filter(pk__in=ids, active=True).in_bulk()
     if len(suppliers) != len(ids):
         raise ValidationError("Há fornecedor inativo ou inexistente na cotação.")
     recipients = []
     for supplier_id in ids:
         supplier = suppliers[supplier_id]
-        user = ensure_supplier_account(supplier)
-        if not user.email:
-            raise ValidationError(f"O fornecedor {supplier.name} não possui e-mail válido.")
-        TenderBid.objects.get_or_create(quotation=quotation, supplier=supplier)
         try:
-            validate_email(supplier.email.strip())
+            validate_email((supplier.email or "").strip())
         except DjangoValidationError:
             raise ValidationError(f"E-mail cadastrado inválido para {supplier.name}.")
-        recipients.append((supplier.pk, supplier.name, user.pk, supplier.email.strip()))
+        TenderBid.objects.get_or_create(quotation=quotation, supplier=supplier)
+        recipients.append(supplier.pk)
     return recipients
 
 
@@ -157,7 +85,7 @@ def _send_bid_invitation(bid):
         email = EmailMultiAlternatives(
             subject=subject, body=plain_text,
             from_email=settings.DEFAULT_FROM_EMAIL,
-            to=[bid.supplier.email],
+            to=[bid.supplier.email.strip()],
         )
         email.attach_alternative(html_body, "text/html")
         logo_path = Path(__file__).resolve().parent / "email_assets" / "daruix-mark.png"
@@ -190,7 +118,7 @@ def resend_invitation(bid_id):
 
 
 def send_invitations(quotation_id, recipients):
-    for supplier_id, _, _, _ in recipients:
+    for supplier_id in recipients:
         bid = TenderBid.objects.get(quotation_id=quotation_id, supplier_id=supplier_id)
         _send_bid_invitation(bid)
 
