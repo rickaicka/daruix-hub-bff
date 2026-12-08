@@ -14,6 +14,7 @@ class Supplier(models.Model):
     payment_terms = models.TextField(blank=True)
     delivery_terms = models.TextField(blank=True)
     address = models.TextField(blank=True)
+    address_details = models.JSONField(default=dict, blank=True)
     notes = models.TextField(blank=True)
     source_key = models.CharField(max_length=255, unique=True)
     name = models.TextField()
@@ -131,3 +132,8 @@ class LaborContract(models.Model):
         constraints = [
             models.UniqueConstraint(fields=["proposal", "number"], name="labor_contract_pc_number"),
         ]
+
+
+class PurchaseOrderDocument(models.Model):
+    order = models.OneToOneField(PurchaseOrder, primary_key=True, on_delete=models.CASCADE)
+    content = models.BinaryField(editable=False)

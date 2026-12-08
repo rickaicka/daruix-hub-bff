@@ -148,174 +148,6 @@ def _read_national_nfse(info):
     }
 
 
-_NUMBER_LABEL = r'(?:n[úu]mero|n[º°])\s+(?:da\s+)?(?:nota(?:\s+fiscal)?|nfs\s*[-.]?\s*e)\b'
-_DATE_LABEL = r'(?:data(?:\s+e\s+hora)?\s+(?:d[ae]\s+)?emiss[ãa]o(?:\s+da\s+NFS-e)?|emitida\s+em)\b'
-_DATE_TOKEN = r'(?:\d{2}[/.-]\d{2}[/.-]\d{4}|\d{4}-\d{2}-\d{2})'
-
-
-def _header_value(text, label, token):
-    lines = text.splitlines()
-    for i, line in enumerate(lines):
-        cells = list(re.finditer(r'\S(?:.*?\S)?(?=\s{2,}|$)', line.rstrip()))
-        for index, cell in enumerate(cells):
-            match = re.search(label, cell.group(), re.I)
-            if not match:
-                continue
-            tail = cell.group()[match.end():].strip(' :#-')
-            pattern = rf'({token})(?![\w/.,-])'
-            same = re.match(pattern, tail)
-            if same:
-                return same[1]
-            if tail:
-                continue
-            following = next((row for row in lines[i+1:i+4] if row.strip()), '')
-            values = re.split(r'\s{2,}', following.strip())
-            if len(values) == len(cells):
-                found = re.match(pattern, values[index])
-                if found:
-                    return found[1]
-    return ''
-
-
-def _invoice_header(text, result):
-    number = _header_value(text, _NUMBER_LABEL, r'\d{1,12}')
-    if number and not result.get('number'):
-        result['number'] = number
-    raw_date = _header_value(text, _DATE_LABEL, _DATE_TOKEN)
-    if raw_date and re.match(r'^\d{2}[/.-]', raw_date):
-        raw_date = re.sub(r'[.-]', '/', raw_date)
-    if raw_date:
-        result['issue_date'] = _issue_date(raw_date)
-    return result
-
-
-
-def _upright_invoice(upload):
-    import io
-    import pytesseract
-    from PIL import Image, ImageOps
-
-    if cmd := os.getenv('TESSERACT_CMD', '').strip():
-        pytesseract.pytesseract.tesseract_cmd = cmd
-    with Image.open(upload) as original:
-        if original.width * original.height > 25_000_000:
-            raise ValueError('Imagem muito grande (limite: 25 megapixels).')
-        image = ImageOps.exif_transpose(original)
-        try:
-            osd = pytesseract.image_to_osd(image, timeout=8)
-        except (RuntimeError, OSError):
-            osd = ''
-        rotation = re.search(r'^Rotate: (90|180|270)$', osd, re.M)
-        if rotation:
-            corrected = io.BytesIO()
-            image.rotate(-int(rotation[1]), expand=True).save(corrected, format='PNG')
-            corrected.seek(0)
-            return corrected
-    upload.seek(0)
-    return upload
-
-
-def _printed_identifiers(text, result):
-    # DANFE: conferir a chave modelo 55 pelo dígito verificador.
-    if re.search(r'DANFE\b|NF\s*-\s*e\b', text, re.I):
-        keys = set()
-        for m in re.finditer(r'(?<!\d)(?:\d{4}[ \t]*){10}\d{4}(?!\d)', text):
-            key = re.sub(r'\s', '', m[0])
-            total = sum(int(v) * (2 + i % 8) for i, v in enumerate(reversed(key[:-1])))
-            check = 11 - total % 11
-            if key[20:22] == '55' and int(key[-1]) == (check if check < 10 else 0):
-                keys.add(key)
-        if len(keys) == 1:
-            key = keys.pop()
-            result.update(access_key=key, issuer_document=key[6:20], series=key[22:25], number=key[25:34])
-        elif not result.get('number'):
-            number = re.search(r'\bN[°ºo]\s*[.]?\s*(\d{3}[.]\d{3}[.]\d{3}|\d{9})(?!\d)', text[:3500], re.I)
-            if number:
-                result['number'] = number[1].replace('.', '')
-    if re.search(r'DANFS[eE]|NFS\s*-\s*e', text, re.I):
-        header = re.search(r'N[ÚU]MERO DA NFS[^\n]*COMPET[^\n]*EMISS[^\n]*\n\s*(\d{1,13})\s+(\d{2}/\d{2}/\d{4})\s+(\d{2}/\d{2}/\d{4})', text, re.I)
-        if header:
-            result.update(number=header[1], issue_date=_issue_date(header[3]))
-        footer = re.search(r'(?m)^\s*(\d{1,13})\s*[/|]\s*((?:\d[ \t]*){50})(?!\d)', text)
-        key = re.sub(r'\s', '', footer[2]) if footer else ''
-        if footer and key[23:36].lstrip('0') == footer[1].lstrip('0'):
-            result.update(number=footer[1], issuer_document=key[9:23], access_key=key)
-    if not result.get('issue_date'):
-        emission = re.search(r'\bEMISS[ÃA]O\s*:\s*(\d{2}/\d{2}/\d{4})', text, re.I)
-        if emission:
-            result['issue_date'] = _issue_date(emission[1])
-    return result
-
-
-
-def _detail_crop(image, bounds, psm=6):
-    import pytesseract
-    left, top, right, bottom = bounds
-    w, h = image.size
-    part = image.crop((int(w*left), int(h*top), int(w*right), int(h*bottom)))
-    part.thumbnail((1800, 1200))
-    return pytesseract.image_to_string(part.resize((part.width*2, part.height*2)),
-                                       lang='por+eng', config=f'--psm {psm}')
-
-
-def _photo_details(upload, result):
-    from PIL import Image, ImageOps
-    raw = result.get('raw_text', '')
-    rental = bool(re.search(r'FATURA DE LOCA', raw, re.I))
-    service = bool(re.search(r'DANFSe|NFS-e', raw, re.I))
-    danfe = bool(re.search(r'DANFE\b|NF-e\b', raw, re.I))
-    if not (rental or service or danfe):
-        return
-    upload.seek(0)
-    with Image.open(upload) as original:
-        image = ImageOps.exif_transpose(original)
-        if rental or service:
-            footer = _detail_crop(image, (0, .91, 1, 1))
-            if service:
-                _printed_identifiers(raw[:300] + '\n' + footer, result)
-            elif re.search(r'BENS M[ÓO]VEIS', footer, re.I):
-                receipt = re.search(r'(?im)^\s*N[°º®?o]\s*(\d{1,12})\s*$', footer)
-                if receipt:
-                    result['number'] = receipt[1]
-        if rental and not result.get('issue_date'):
-            date_line = _detail_crop(image, (.54, .132, .74, .153), psm=7)
-            _invoice_header(date_line, result)
-            date_match = re.search(r'EMISS[ÃA]O\s*:\s*(\d{2}/\d{2}/\d{4})', date_line, re.I)
-            if date_match:
-                result['issue_date'] = _issue_date(date_match[1])
-        if danfe and not service and not rental:
-            issuer = _detail_crop(image, (0, .085, .45, .21))
-            company = re.search(r'(?im)^\W*([A-ZÀ-Ý][A-ZÀ-Ý &.]{5,85}\bLTDA)\b', issuer)
-            if company:
-                result['issuer_name'] = company[1].strip()
-            elif not result.get('issuer_name') or re.search(r'CODIGO ANTT|PLACA\s*DO\s*VEICULO', result['issuer_name'], re.I):
-                receipt = _detail_crop(image, (0, .036, .72, .067))
-                company = re.search(r'REC[A-ZÀ-Ý]{2,7}MOS\s+D[EB]\s+([^\n]{3,100}?\bLTDA)\b', receipt, re.I)
-                result['issuer_name'] = company[1] if company else ''
-            if result.get('total_value') is None:
-                box = _detail_crop(image, (.72, .395, .98, .47))
-                amount = re.search(
-                    r'(?im)\bTOTAL\s*DA\s*NOTA\b[^\n]*\n([^\n]+)', box
-                )
-                if amount:
-                    values = re.findall(r'(?<![\d.,])\d+(?:\.\d{3})*,\d{2}(?!\d)', amount[1])
-                    if values:
-                        result['total_value'] = _money(values[-1])
-    if service:
-        match = re.search(r'(?im)^.*EMISS[ÃA]O[^\n]*NFS[^\n]*\n[^\n]*?(\d{2}/\d{2}/\d{4})\s+\d{1,2}:\d{2}', raw)
-        if match:
-            result['issue_date'] = _issue_date(match[1])
-    if danfe and not service:
-        date_row = re.search(r'(?im)\bDA EMISS[ÃA]O[^\n]*\n[^\n]*?(\d{2}/\d{2}/\d{4})', raw)
-        if date_row and not result.get('issue_date'):
-            result['issue_date'] = _issue_date(date_row[1])
-        amount = re.search(r'(?im)\bTOTAL\s*DA\s*NOTA[^\n]*\n(?:[\W_]*\n)?([^\n]+)', raw)
-        if amount:
-            values = re.findall(r'(?<!\d)\d+(?:\.\d{3})*,\d{2}(?!\d)', amount[1])
-            if values:
-                result['total_value'] = _money(values[-1])
-
-
 def read_invoice(upload):
     name = upload.name.lower()
     if name.endswith('.xml'):
@@ -347,22 +179,12 @@ def read_invoice(upload):
     elif not name.endswith(('.png', '.jpg', '.jpeg', '.webp')):
         raise ValueError('Formato não suportado. Envie XML, PDF, JPG, PNG ou WEBP.')
     else:
-        upload = _upright_invoice(upload)
         result = _read_image(upload)
-    _invoice_header(result.get('raw_text') or '', result)
-    _printed_identifiers(result.get('raw_text') or '', result)
-    if not name.endswith('.pdf'):
-        try:
-            _photo_details(upload, result)
-        except (RuntimeError, OSError):
-            result['warnings'].append('Falha na conferência por recorte; revise os campos reconhecidos.')
-    if result.get('number'):
-        result['warnings'] = [w for w in result['warnings'] if not ('número' in w.lower() and 'não' in w.lower())]
-    result.setdefault('issue_date', None)
-    result['issuer_name'] = re.sub(
-        r'(\b(?:LTDA|EIRELI|S/A)\.?)\s+[^\n|]{2,60}?\s*/\s*[A-Z]{2}\b.*$',
-        r'\1', result.get('issuer_name') or '', flags=re.I,
+    match = re.search(
+        r'\b(?:data(?:\s+e\s+hora)?\s+(?:d[ae]\s+)?emiss[ãa]o|emitida\s+em)\s*[:\-]?\s*(\d{2}/\d{2}/\d{4})\b',
+        result.get('raw_text') or '', re.I,
     )
+    result['issue_date'] = _issue_date(match[1]) if match else None
     return result
 
 
@@ -487,12 +309,6 @@ def _read_pdf(upload):
 
     # PDFs may have a text layer with headers, but not all actual field values.
     required = ('number', 'issuer_name', 'issuer_document', 'total_value')
-    _invoice_header(text, result)
-    if text.strip() and (not result.get('number') or not result.get('issue_date')):
-        plain = '\n'.join(page.extract_text() or '' for page in document.pages)
-        if plain.strip() and plain != text:
-            _invoice_header(plain, result)
-            _fill_missing(result, _parse_ocr_text(plain))
     if all(result.get(field) for field in required):
         return result
 

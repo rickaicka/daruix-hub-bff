@@ -23,7 +23,7 @@ class SupplierRead(serializers.ModelSerializer):
     class Meta:
         model = Supplier
         # Condições padrão do cadastro, usadas para preencher o comparativo.
-        fields = SUPPLIER_FIELDS + ("payment_terms", "delivery_terms", "status", "evaluation")
+        fields = SUPPLIER_FIELDS + ("address", "payment_terms", "delivery_terms", "status", "evaluation")
 
 
 class MapSummary(serializers.ModelSerializer):
@@ -137,6 +137,16 @@ class SupplierWrite(serializers.ModelSerializer):
     def get_evaluation(self, obj):
         return SupplierRead(obj).data["evaluation"]
 
+    address_details = serializers.DictField(
+        child=serializers.CharField(allow_blank=True), required=False,
+    )
+
+    def validate_address_details(self, value):
+        keys = {"street", "number", "complement", "district", "city", "state", "postal_code"}
+        if set(value) - keys:
+            raise serializers.ValidationError("O endereço contém campos desconhecidos.")
+        return value
+
     def validate_payment_score(self, value):
         if value is not None and not 0 <= value <= 5:
             raise serializers.ValidationError("A nota de pagamento deve estar entre 0 e 5.")
@@ -144,7 +154,7 @@ class SupplierWrite(serializers.ModelSerializer):
 
     class Meta:
         model = Supplier
-        fields = SUPPLIER_FIELDS + ("rg", "active", "address", "notes", "portal_profile", "trade_name",
+        fields = SUPPLIER_FIELDS + ("rg", "active", "address", "address_details", "notes", "portal_profile", "trade_name",
                                    "business_segment", "website", "payment_terms", "delivery_terms", "payment_score", "status", "evaluation")
         read_only_fields = ("status", "evaluation")
         extra_kwargs = {"name": {"max_length": 255}, "contact": {"required": True, "allow_blank": False}}

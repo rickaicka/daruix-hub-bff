@@ -232,6 +232,26 @@ class PartyViewSet(viewsets.ModelViewSet):
                 )
             )
 
+        for field in ("legal_name", "trade_name"):
+            value = request.query_params.get(field, "").strip()
+            if value:
+                queryset = queryset.filter(**{f"{field}__icontains": value})
+
+        document = request.query_params.get("document", "").strip()
+        if document:
+            from django.db.models import Value
+            from django.db.models.functions import Replace
+
+            normalized = document
+            expression = "document"
+            for separator in (".", "/", "-", " "):
+                normalized = normalized.replace(separator, "")
+                expression = Replace(expression, Value(separator), Value(""))
+            if normalized:
+                queryset = queryset.annotate(search_document=expression).filter(
+                    search_document__icontains=normalized
+                )
+
         page = self.paginate_queryset(
             queryset
         )

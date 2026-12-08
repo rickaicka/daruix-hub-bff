@@ -11,7 +11,10 @@ from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
 
-from .models import PurchaseOrder, QuotationMap, Supplier
+from django.http import HttpResponse
+from django.utils.http import content_disposition_header
+from .order_pdf import order_context, render as render_order_pdf
+from .models import PurchaseOrderDocument, PurchaseOrder, QuotationMap, Supplier
 from .serializers import MapRead, MapSummary, MapWrite, SupplierRead, SupplierWrite, TenderPublish, VersionWrite
 from .services import can_manage, resolve_ready
 from .quote_sync import merge_buyer_quotes
@@ -322,6 +325,11 @@ class MapView(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Generic
                 quotation_map=quotation, code=code, promised_delivery_at=promised_date, **data
             ))
         PurchaseOrder.objects.bulk_create(orders)
+        for order in quotation.orders.select_related(
+            "quotation_map__buyer", "quotation_map__requisition__proposal__party",
+            "quotation_map__requisition__proposal__work_address", "labor_contract",
+        ):
+            PurchaseOrderDocument.objects.create(order=order, content=render_order_pdf(order_context(order)))
         # Não enviar mensagens durante a transação: primeiro confirmar todas as OCs.
         notification_ids = prepare_outcome_notifications(quotation)
         response = self._save(quotation, Status.ORDERED)
@@ -334,6 +342,15 @@ class PurchaseOrderDeliveryView(viewsets.GenericViewSet):
     """Registro de datas reais para pontuação de pontualidade: somente Compras."""
     permission_classes = [ManageQuotations]
     lookup_value_regex = r"[0-9]+"
+
+    @action(detail=True, methods=["get"], url_path="pdf")
+    def pdf(self, request, pk=None):
+        order = get_object_or_404(PurchaseOrder, pk=pk)
+        content = render_order_pdf(order_context(order))
+        response = HttpResponse(content, content_type="application/pdf")
+        response["Cache-Control"] = "private, no-store"
+        response["Content-Disposition"] = content_disposition_header(True, f"{order.code}.pdf")
+        return response
 
     @action(detail=True, methods=["patch"], url_path="delivery")
     @transaction.atomic
