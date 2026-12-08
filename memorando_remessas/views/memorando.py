@@ -4,6 +4,7 @@ from django.http import HttpResponse
 from django.db import transaction
 from memorando_remessas.models.nota_fiscal import ShipmentMemoInvoice
 from memorando_remessas.serializers.nota_fiscal import InvoiceSerializer, InvoiceBatchSerializer
+from memorando_remessas.services.documento_emitente import documento_valido
 from memorando_remessas.services.nota_fiscal_reader import read_invoice
 from memorando_remessas.services.memorando_pdf_service import generate_shipment_memo_pdf
 from django.db.models import Prefetch
@@ -278,7 +279,9 @@ class ShipmentMemoViewSet(ModelViewSet):
             return Response({'detail':'Arquivo obrigatório, máximo 10 MB.'}, status=400)
         try:
             data = read_invoice(upload)
-            if data.get('source') == 'OCR':
+            if not documento_valido(data.get('issuer_document')):
+                data.setdefault('warnings', []).append('CPF/CNPJ inválido. Revise o documento do emitente antes de salvar.')
+            elif data.get('source') == 'OCR':
                 self._completar_emitente(data)
             return Response(data)
         except (ValueError, ET.ParseError) as exc:
