@@ -96,7 +96,10 @@ def validate_quotes(quotation, quotes):
         if supplier is None:
             raise ValidationError("Fornecedor inválido ou inativo.")
         supplier_snapshot = dict(previous.get(supplier.pk) or SupplierRead(supplier).data)
-        supplier_snapshot.update({field: quote[field] for field in ("contact", "phone", "email") if field in quote})
+        supplier_snapshot.update({field: quote[field] for field in ("contact", "phone") if field in quote})
+        registered = (supplier.email or "").strip()
+        manual = "" if registered else (quote.get("email", supplier_snapshot.get("manual_email", supplier_snapshot.get("email"))) or "").strip()
+        supplier_snapshot.update(email=registered or manual, manual_email=manual)
         offers = []
         seen = set()
         for offer in quote["offers"]:

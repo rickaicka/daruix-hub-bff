@@ -1,3 +1,5 @@
+import re
+
 from django.http import HttpResponse
 from django.db import transaction
 from memorando_remessas.models.nota_fiscal import ShipmentMemoInvoice
@@ -252,6 +254,23 @@ class ShipmentMemoViewSet(ModelViewSet):
             for permission_class in permission_classes
         ]
 
+    @staticmethod
+    def _completar_emitente(data):
+        from quotation_maps.models import Supplier
+
+        doc = re.sub(r'[./\s-]', '', data.get('issuer_document') or '').upper()
+        if not re.fullmatch(r'[A-Z0-9]{12}\d{2}', doc):
+            return
+        masked = f'{doc[:2]}.{doc[2:5]}.{doc[5:8]}/{doc[8:12]}-{doc[12:]}'
+        matches = list(Supplier.objects.filter(active=True, document__in=(doc, masked))
+                       .exclude(name='').values_list('name', 'trade_name')[:2])
+        if len(matches) == 1:
+            name, trade = matches[0]
+            if name.strip():
+                data['issuer_name'] = name.strip()
+            if trade and trade.strip() and not data.get('trade_name'):
+                data['trade_name'] = trade.strip()
+
     @action(detail=False, methods=['post'], url_path='ler-nota', parser_classes=[MultiPartParser])
     def read_invoice_file(self, request):
         upload = request.FILES.get('file')
@@ -259,6 +278,8 @@ class ShipmentMemoViewSet(ModelViewSet):
             return Response({'detail':'Arquivo obrigatório, máximo 10 MB.'}, status=400)
         try:
             data = read_invoice(upload)
+            if data.get('source') == 'OCR':
+                self._completar_emitente(data)
             return Response(data)
         except (ValueError, ET.ParseError) as exc:
             return Response({'detail':str(exc)}, status=400)

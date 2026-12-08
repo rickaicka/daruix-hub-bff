@@ -14,6 +14,7 @@ from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
+from .recipient_email import bid_email, quotation_email
 from .models import Supplier, TenderBid, QuotationMap
 
 logger = logging.getLogger(__name__)
@@ -37,12 +38,14 @@ def invite_selected(quotation):
     if len(suppliers) != len(ids):
         raise ValidationError("Há fornecedor inativo ou inexistente na cotação.")
     recipients = []
-    for supplier_id in ids:
+    for quote in quotation.quotes:
+        snapshot = quote["supplier"]
+        supplier_id = int(snapshot["id"])
         supplier = suppliers[supplier_id]
         try:
-            validate_email((supplier.email or "").strip())
+            validate_email(quotation_email(supplier, snapshot))
         except DjangoValidationError:
-            raise ValidationError(f"E-mail cadastrado inválido para {supplier.name}.")
+            raise ValidationError(f"E-mail de convite inválido para {supplier.name}.")
         TenderBid.objects.get_or_create(quotation=quotation, supplier=supplier)
         recipients.append(supplier.pk)
     return recipients
@@ -82,10 +85,12 @@ def _send_bid_invitation(bid):
     )
     try:
         html_body = render_to_string("quotation_maps/invitation_email.html", context)
+        recipient = bid_email(bid)
+        validate_email(recipient)
         email = EmailMultiAlternatives(
             subject=subject, body=plain_text,
             from_email=settings.DEFAULT_FROM_EMAIL,
-            to=[bid.supplier.email.strip()],
+            to=[recipient],
         )
         email.attach_alternative(html_body, "text/html")
         logo_path = Path(__file__).resolve().parent / "email_assets" / "daruix-mark.png"

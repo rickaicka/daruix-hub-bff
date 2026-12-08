@@ -1,5 +1,6 @@
 from rest_framework import serializers
 
+from .recipient_email import quotation_email
 from .composition_paths import composition_paths
 from .models import PurchaseOrder, QuotationMap, Supplier
 
@@ -62,6 +63,9 @@ class MapRead(MapSummary):
             quote = {**original, "supplier": dict(original.get("supplier") or {})}
             supplier = suppliers.get(quote["supplier"].get("id"))
             if supplier:
+                if quotation.status in (QuotationMap.Status.READY, QuotationMap.Status.DRAFT):
+                    quote["supplier"]["registered_email"] = (supplier.email or "").strip()
+                    quote["supplier"]["email"] = quotation_email(supplier, quote["supplier"])
                 quote["supplier"].update(
                     payment_terms=supplier.payment_terms,
                     delivery_terms=supplier.delivery_terms,

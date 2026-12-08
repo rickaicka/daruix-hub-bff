@@ -8,6 +8,7 @@ from django.db import transaction
 from django.template.loader import render_to_string
 from django.utils import timezone
 
+from .recipient_email import bid_email
 from .models import PurchaseOrder, TenderBid, TenderOutcomeNotification
 
 logger = logging.getLogger(__name__)
@@ -23,7 +24,7 @@ def prepare_outcome_notifications(quotation):
     for bid in submitted:
         if bid.supplier_id in awarded_ids:
             continue
-        email = bid.supplier.email.strip()
+        email = bid_email(bid)
         notification, created = TenderOutcomeNotification.objects.get_or_create(
             quotation=quotation, supplier=bid.supplier,
             defaults={"recipient_email": email},
