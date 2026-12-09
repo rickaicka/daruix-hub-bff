@@ -1,4 +1,6 @@
 from django.contrib import admin
+from django.core.exceptions import PermissionDenied
+from django.db import router, transaction
 from django.utils.html import format_html
 
 from memorando_remessas.models import (
@@ -12,14 +14,16 @@ from memorando_remessas.models import (
 )
 
 
-# O histórico e os anexos continuam somente para leitura no Admin.
-# A exceção vale apenas durante a coleta de exclusão de um memorando.
+# A autorização para registros relacionados é limitada aos memorandos
+# selecionados e somente durante a coleta de exclusão no Admin.
 def _can_delete_memo_related(request, obj):
     return bool(
-        getattr(request, "_shipment_memo_cascade_delete", False)
+        request.user.is_active
         and request.user.is_superuser
         and obj is not None
-        and obj.shipment_memo.is_draft
+        and obj.shipment_memo_id in getattr(
+            request, "_shipment_memo_cascade_ids", ()
+        )
     )
 
 
@@ -315,20 +319,48 @@ class ShipmentMemoAdmin(admin.ModelAdmin):
     ]
 
     def has_delete_permission(self, request, obj=None):
-        # Mesma regra de status usada pelo serviço de memorandos.
-        return (
-            request.user.is_superuser
+        # Exclusão administrativa excepcional: apenas superusuários ativos.
+        # A API continua restringindo a exclusão a rascunhos.
+        return bool(
+            request.user.is_active
+            and request.user.is_superuser
             and super().has_delete_permission(request, obj)
-            and (obj is None or obj.is_draft)
+            and (obj is None or not obj.is_processing)
         )
 
     def get_deleted_objects(self, objs, request):
-        previous = getattr(request, "_shipment_memo_cascade_delete", False)
-        request._shipment_memo_cascade_delete = self.has_delete_permission(request)
+        objs = list(objs)
+        previous = getattr(request, "_shipment_memo_cascade_ids", ())
+        request._shipment_memo_cascade_ids = frozenset(
+            obj.pk for obj in objs if self.has_delete_permission(request, obj)
+        )
         try:
+            # Mantém as verificações nativas, inclusive FK PROTECT.
             return super().get_deleted_objects(objs, request)
         finally:
-            request._shipment_memo_cascade_delete = previous
+            request._shipment_memo_cascade_ids = previous
+
+    def delete_model(self, request, obj):
+        # Revalida sob bloqueio para não remover um envio em andamento.
+        using = router.db_for_write(self.model, instance=obj)
+        with transaction.atomic(using=using):
+            current = self.model._base_manager.using(using).select_for_update().get(pk=obj.pk)
+            if not self.has_delete_permission(request, current):
+                raise PermissionDenied("Exclusão administrativa não autorizada.")
+            super().delete_model(request, current)
+
+    def delete_queryset(self, request, queryset):
+        # Não usa SELECT FOR UPDATE sobre o queryset DISTINCT do Admin.
+        using = queryset.db
+        with transaction.atomic(using=using):
+            ids = list(queryset.values_list("pk", flat=True).distinct())
+            locked = self.model._base_manager.using(using).filter(pk__in=ids)
+            current = list(locked.select_for_update().order_by("pk"))
+            if any(not self.has_delete_permission(request, obj) for obj in current):
+                raise PermissionDenied("A seleção contém memorando cuja exclusão não é autorizada.")
+            if not self.has_delete_permission(request):
+                raise PermissionDenied("Exclusão administrativa não autorizada.")
+            super().delete_queryset(request, locked)
 
     @admin.display(
         description="Responsável principal",
