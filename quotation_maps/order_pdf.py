@@ -1,4 +1,5 @@
-from decimal import Decimal
+from datetime import date, datetime
+from decimal import Decimal, localcontext
 from io import BytesIO
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -26,6 +27,18 @@ def money(value):
     return "R$ " + number(value, 2)
 
 
+def date_br(value):
+    """Format a stored ISO date for display, preserving empty/legacy values."""
+    if not value:
+        return ""
+    if isinstance(value, (date, datetime)):
+        return value.strftime("%d/%m/%Y")
+    try:
+        return date.fromisoformat(str(value)).strftime("%d/%m/%Y")
+    except ValueError:
+        return str(value)
+
+
 def address_text(address):
     if not address:
         return ""
@@ -33,15 +46,8 @@ def address_text(address):
                                    address.district, address.city, address.state, address.postal_code)))
 
 
-def order_context(order):
-    from django.utils import timezone
-
-    quotation = order.quotation_map
-    requisition = quotation.requisition
-    proposal = requisition.proposal
+def proposal_addresses(proposal):
     party = proposal.party
-    supplier = order.supplier_snapshot
-    terms = order.terms
     billing = party.addresses.filter(is_active=True, label__iexact="Cobrança").first()
     primary = party.addresses.filter(is_active=True, is_primary=True).first()
     details = proposal.commercial_details or {}
@@ -57,20 +63,39 @@ def order_context(order):
         return lines(group.get("address") or fallback,
                      " · ".join(filter(None, (group.get(k) for k in ("district", "city", "state", "postal_code")))))
 
-    return dict(code=order.code, date=timezone.localdate(order.created_at).strftime("%d/%m/%Y"),
-                work=proposal.work_name, reference=f"{proposal.code}  ·  {quotation.code}  ·  {requisition.number}",
-                invoice=lines(invoice.get("legal_name") or party.legal_name,
+    return dict(invoice=lines(invoice.get("legal_name") or party.legal_name,
                               invoice.get("document") or party.document,
                               invoice.get("state_registration") or party.state_registration,
                               location(invoice, address_text(primary)), instructions.get("billing")),
                 billing=lines(location(collection, address_text(billing)), collection.get("email"),
                               collection.get("phone"), instructions.get("collection")),
                 delivery=lines(location(delivery, address_text(proposal.work_address)), delivery.get("contact"),
-                               delivery.get("phone"), delivery.get("reference"), instructions.get("delivery")),
+                               delivery.get("phone"), delivery.get("reference"), instructions.get("delivery")))
+
+
+def order_context(order):
+    from django.utils import timezone
+    quotation = order.quotation_map
+    requisition = quotation.requisition if quotation else None
+    proposal = order.proposal
+    issuer = order.issuer or (quotation.buyer if quotation else None)
+    supplier = order.supplier_snapshot
+    terms = order.terms
+    instructions = (proposal.commercial_details or {}).get("instructions") or {}
+    defaults = proposal_addresses(proposal)
+    reference = f"{proposal.code}  ·  {quotation.code}  ·  {requisition.number}" if quotation else f"{proposal.code}  ·  OC avulsa"
+    if getattr(order, 'revision', 1) > 1:
+        reference += f"  ·  Revisão {order.revision:02}"
+    custom = terms.get("addresses", {})
+    return dict(code=order.code, date=timezone.localdate(order.created_at).strftime("%d/%m/%Y"),
+                work=proposal.work_name, reference=reference,
+                invoice=custom.get("invoice") or defaults["invoice"],
+                billing=custom.get("billing") or defaults["billing"],
+                delivery=custom.get("delivery") or defaults["delivery"],
                 supplier_address=supplier.get("address") or order.supplier.address,
                 observations=instructions.get("other"),
                 supplier=supplier, terms=terms, lines=order.lines, total=order.total,
-                buyer=getattr(quotation.buyer, "name", "") or getattr(quotation.buyer, "username", ""),
+                buyer=getattr(issuer, "name", "") or getattr(issuer, "username", ""),
                 contract=getattr(order.labor_contract, "number", ""),
                 deadline=order.promised_delivery_at.strftime("%d/%m/%Y") if order.promised_delivery_at else "")
 
@@ -135,18 +160,25 @@ def render(data):
         details.extend(str(line[k]) for k in ("brand","notes","quote_notes") if line.get(k))
         if line.get("period"):
             details.append(f"Período: {line['period']} {line.get('period_unit','')}")
+        for tax, label in (("icms", "ICMS incluso"), ("ipi", "IPI adicional")):
+            if Decimal(str(line.get(tax + "_rate") or 0)):
+                details.append(f"{label}: {number(line[tax + '_rate'])}% · {money(line.get(tax + '_value'))}")
         rows.append([p(i),p(number(line["quantity"])),p(line["unit"]),p("\n".join(details)),
                      p(money(line["unit_price"]),0,8,align=2),p(money(line["total"]),1,8,align=2)])
     story.extend([grid(rows,[.07,.09,.075,.445,.15,.17],[
         ("BACKGROUND",(0,0),(-1,0),colors.HexColor(INK)),
         ("LINEBELOW",(0,1),(-1,-1),.3,colors.lightgrey)],1),Spacer(1,8)])
-    subtotal=sum(Decimal(str(line["total"])) for line in data["lines"])
+    with localcontext() as ctx:
+        ctx.prec = 64
+        subtotal=sum(Decimal(str(line["total"])) for line in data["lines"])
     for label,value in [("Subtotal dos itens",subtotal),("Frete",terms.get("freight")),
-                        ("Desconto",terms.get("discount"))]:
+                        ("Desconto",terms.get("discount")), ("Outros impostos / despesas" if terms.get("calculation_version") == "ITEM_TAX_V1" else "Outras despesas",terms.get("other")), ("IPI adicional",terms.get("ipi"))]:
+        if label in ("Outros impostos / despesas", "Outras despesas", "IPI adicional") and value is None:
+            continue
         story.append(grid([[p(label,align=2),p(money(value),align=2)]],[.75,.25]))
     story.append(grid([[p("Total da ordem",1,11,"#FFFFFF"),p(money(data["total"]),2,11,"#FFFFFF",2)]],
                       [.65,.35],[("BACKGROUND",(0,0),(-1,-1),colors.HexColor(RED))]))
-    for label,value in [("Observações da PC",data.get("observations")),("Observações",terms.get("notes")),("Comprador",data["buyer"]),("Contrato",data["contract"])]:
+    for label,value in [("Observações da PC",data.get("observations")),("Observações",terms.get("notes")), ("ICMS informado (incluso nos preços)", money(terms["icms"]) if terms.get("icms") else ""), ("CNO",terms.get("cno")), ("Garantia",terms.get("warranty")), ("Medição",terms.get("measurement")), ("Vencimento",date_br(terms.get("due_date"))), ("Horário de entrega",terms.get("delivery_time")),("Comprador",data["buyer"]),("Contrato",data["contract"])]:
         if value:
             story.extend([Spacer(1,8),*field(label,value)])
     doc.build(story,onFirstPage=page,onLaterPages=page)

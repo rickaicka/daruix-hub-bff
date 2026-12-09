@@ -96,6 +96,12 @@ class TenderView(viewsets.GenericViewSet):
         # A data da proposta é definida sempre no servidor quando o fornecedor envia.
         # Ignora qualquer data recebida do navegador, inclusive em atualizações.
         data["quoted_on"] = timezone.localdate()
+        previous = participation.offer or {}
+        old_offers = {o["item_id"]: o for o in previous.get("offers", [])}
+        data.setdefault("other", previous.get("other", "0"))
+        for offer in data["offers"]:
+            for key in ("icms_rate", "ipi_rate"):
+                offer.setdefault(key, old_offers.get(offer["item_id"], {}).get(key))
         data["offers"] = [dict(offer, available_quantity=None, brand="", selected=False)
                           for offer in data["offers"] if offer["unit_price"] is not None]
         if not data["offers"]:

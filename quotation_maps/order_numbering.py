@@ -62,3 +62,25 @@ def legacy_last_sequence(pc_code: str) -> int:
     if result["found"] != (raw_count > 0) or (raw_count == 0 and raw_sequence != 0):
         raise ValueError(f"Resposta de conciliação inconsistente para {pc_code}.")
     return raw_sequence
+
+
+def allocate_order_codes(proposal_id, count=1):
+    """Reserve a sequência sob o mesmo lock em AMBOS os fluxos.
+
+    O chamador precisa persistir todas as OCs antes do commit da transação.
+    """
+    from django.db import transaction
+    from commercial.models import Proposal
+    from .models import PurchaseOrder
+    if not transaction.get_connection().in_atomic_block:
+        raise RuntimeError("A emissão exige uma transação ativa.")
+    if count < 1:
+        raise ValueError("Informe pelo menos uma OC.")
+    proposal = Proposal.objects.select_for_update().get(pk=proposal_id)
+    sequence = legacy_last_sequence(proposal.code)
+    prefix = "OC" + proposal.code[2:]
+    for code in PurchaseOrder.objects.filter(code__startswith=prefix).values_list("code", flat=True):
+        suffix = code[len(prefix):]
+        if len(suffix) == 3 and suffix.isascii() and suffix.isdigit():
+            sequence = max(sequence, int(suffix))
+    return [make_order_code(proposal.code, sequence + i) for i in range(1, count + 1)]

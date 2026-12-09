@@ -30,6 +30,9 @@ class Supplier(models.Model):
 
 
 class QuotationMap(models.Model):
+    labor_contract = models.ForeignKey("LaborContract", blank=True, null=True,
+                                       related_name="quotation_maps", on_delete=models.PROTECT)
+
     class Status(models.TextChoices):
         READY = "READY", "Pronto para cotar"
         DRAFT = "DRAFT", "Em cotação"
@@ -55,9 +58,17 @@ class QuotationMap(models.Model):
 
 class PurchaseOrder(models.Model):
     labor_contract = models.ForeignKey("LaborContract", null=True, blank=True, on_delete=models.PROTECT, related_name="orders")
-    # Identificador comercial exclusivo do Hub; não equivale à sequência legada.
+    class Origin(models.TextChoices):
+        QUOTATION_MAP = "QUOTATION_MAP", "Mapa de Cotação"
+        MANUAL = "MANUAL", "Avulsa"
+
+    revision = models.PositiveIntegerField(default=1)
+    origin = models.CharField(max_length=20, choices=Origin.choices, default=Origin.QUOTATION_MAP, db_index=True)
+    proposal = models.ForeignKey("commercial.Proposal", on_delete=models.PROTECT, related_name="purchase_orders")
+    issuer = models.ForeignKey("accounts.User", null=True, blank=True, on_delete=models.SET_NULL, related_name="purchase_orders_issued")
+    # Código comercial único compartilhado por PC.
     code = models.CharField(max_length=40, unique=True)
-    quotation_map = models.ForeignKey(QuotationMap, on_delete=models.PROTECT, related_name="orders")
+    quotation_map = models.ForeignKey(QuotationMap, null=True, blank=True, on_delete=models.PROTECT, related_name="orders")
     supplier = models.ForeignKey(Supplier, on_delete=models.PROTECT)
     supplier_snapshot = models.JSONField()
     lines = models.JSONField()
@@ -67,9 +78,19 @@ class PurchaseOrder(models.Model):
     promised_delivery_at = models.DateField(null=True, blank=True)
     delivered_at = models.DateField(null=True, blank=True)
 
+    def save(self, *args, **kwargs):
+        # Compatibilidade com chamadas existentes que ainda criam OC pelo mapa.
+        if self.quotation_map_id and not self.proposal_id:
+            self.proposal_id = self.quotation_map.requisition.proposal_id
+            self.issuer_id = self.issuer_id or self.quotation_map.buyer_id
+        return super().save(*args, **kwargs)
+
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=["quotation_map", "supplier"], name="unique_order_per_map_supplier"),
+            models.CheckConstraint(condition=(models.Q(origin="MANUAL", quotation_map__isnull=True) |
+                                              models.Q(origin="QUOTATION_MAP", quotation_map__isnull=False)),
+                                   name="oc_origin_matches_map"),
         ]
 
 
@@ -137,3 +158,40 @@ class LaborContract(models.Model):
 class PurchaseOrderDocument(models.Model):
     order = models.OneToOneField(PurchaseOrder, primary_key=True, on_delete=models.CASCADE)
     content = models.BinaryField(editable=False)
+
+
+class PurchaseOrderChange(models.Model):
+    class Status(models.TextChoices):
+        PENDING = 'PENDING', 'Aguardando aprovação'
+        APPROVED = 'APPROVED', 'Alteração autorizada'
+        REVIEW = 'REVIEW', 'Aguardando aprovação da revisão'
+        REJECTED = 'REJECTED', 'Reprovada'
+        CANCELLED = 'CANCELLED', 'Cancelada'
+        APPLIED = 'APPLIED', 'Concluída'
+
+    order = models.ForeignKey(PurchaseOrder, on_delete=models.PROTECT, related_name='change_requests')
+    requester = models.ForeignKey('accounts.User', on_delete=models.PROTECT, related_name='+')
+    decided_by = models.ForeignKey('accounts.User', null=True, blank=True, on_delete=models.PROTECT, related_name='+')
+    cancelled_by = models.ForeignKey('accounts.User', null=True, blank=True, on_delete=models.PROTECT, related_name='+')
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING)
+    reason = models.TextField()
+    decision_note = models.TextField(blank=True)
+    base_revision = models.PositiveIntegerField()
+    before = models.JSONField()
+    after = models.JSONField(null=True, blank=True)
+    proposed = models.JSONField(null=True, blank=True)
+    approval_limit_used = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
+    revision_delta = models.DecimalField(max_digits=34, decimal_places=2, null=True, blank=True)
+    final_decided_by = models.ForeignKey('accounts.User', null=True, blank=True, on_delete=models.PROTECT, related_name='+')
+    final_decided_at = models.DateTimeField(null=True, blank=True)
+    final_decision_note = models.TextField(blank=True)
+    previous_pdf = models.BinaryField(null=True, editable=False)
+    revised_pdf = models.BinaryField(null=True, editable=False)
+    requested_at = models.DateTimeField(auto_now_add=True)
+    decided_at = models.DateTimeField(null=True, blank=True)
+    applied_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-id']
+        constraints = [models.UniqueConstraint(fields=['order'], condition=models.Q(status__in=['PENDING', 'APPROVED', 'REVIEW']), name='unique_open_oc_change')]

@@ -19,14 +19,14 @@ def hub_purchase_orders(request):
     if not supplied or not hmac.compare_digest(supplied.encode(), expected.encode()):
         return Response({'detail': 'Não autorizado.'}, status=403)
 
-    qs = PurchaseOrder.objects.select_related('quotation_map__requisition__proposal','supplier')
+    qs = PurchaseOrder.objects.select_related('proposal','supplier')
     params = request.query_params
     if search := params.get('search', '').strip()[:150]:
         qs = qs.filter(Q(code__icontains=search) | Q(supplier__name__icontains=search) |
                        Q(quotation_map__code__icontains=search) |
-                       Q(quotation_map__requisition__proposal__code__icontains=search))
+                       Q(proposal__code__icontains=search))
     if pc := params.get('pc', '').strip():
-        qs = qs.filter(quotation_map__requisition__proposal__code__iexact=pc)
+        qs = qs.filter(proposal__code__iexact=pc)
     if code := params.get('code', '').strip():
         qs = qs.filter(code__iexact=code)
     try:
@@ -39,11 +39,11 @@ def hub_purchase_orders(request):
     result = []
     for order in orders:
         quotation = order.quotation_map
-        proposal = quotation.requisition.proposal
+        proposal = order.proposal
         result.append({
             'id': order.pk, 'source': 'hub', 'number': order.code, 'cod': order.code.removeprefix('OC'),
-            'pc_number': proposal.code, 'quotation_map': quotation.code,
-            'rm': quotation.requisition.number, 'work': proposal.work_name,
+            'pc_number': proposal.code, 'quotation_map': quotation.code if quotation else None, 'origin': order.origin,
+            'rm': quotation.requisition.number if quotation else None, 'work': proposal.work_name,
             'supplier': order.supplier_snapshot,
             'items': order.lines, 'terms': order.terms,
             'total': str(order.total), 'issued_at': order.created_at.isoformat(),

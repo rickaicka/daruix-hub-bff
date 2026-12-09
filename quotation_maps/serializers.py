@@ -2,7 +2,7 @@ from rest_framework import serializers
 
 from .recipient_email import quotation_email
 from .composition_paths import composition_paths
-from .models import PurchaseOrder, QuotationMap, Supplier
+from .models import LaborContract, PurchaseOrder, QuotationMap, Supplier
 
 
 SUPPLIER_FIELDS = ("id", "name", "document", "contact", "phone", "email", "fax")
@@ -37,12 +37,23 @@ class MapSummary(serializers.ModelSerializer):
 
 
 class OrderRead(serializers.ModelSerializer):
+    labor_contract_number = serializers.CharField(source="labor_contract.number", read_only=True, default=None)
+
     class Meta:
         model = PurchaseOrder
-        fields = ("id", "code", "supplier_snapshot", "lines", "terms", "total", "created_at", "promised_delivery_at")
+        fields = ("id", "code", "supplier_snapshot", "lines", "terms", "total", "created_at", "promised_delivery_at", "labor_contract", "labor_contract_number")
 
 
 class MapRead(MapSummary):
+    labor_contract_number = serializers.CharField(source="labor_contract.number", read_only=True, default=None)
+    labor_contracts = serializers.SerializerMethodField()
+
+    def get_labor_contracts(self, quotation):
+        if quotation.status == QuotationMap.Status.CANCELLED:
+            return []
+        return list(LaborContract.objects.filter(proposal__code__iexact=quotation.requisition.proposal.code)
+                    .order_by("number", "pk").values("id", "number", "service", "supplier__name"))
+
     buyer = serializers.SerializerMethodField()
 
     def get_buyer(self, quotation):
@@ -80,7 +91,7 @@ class MapRead(MapSummary):
         return result
 
     class Meta(MapSummary.Meta):
-        fields = MapSummary.Meta.fields + ("version", "items", "quotes", "notes", "orders", "tender_opened_at", "tender_closed_at", "tender_deadline", "buyer")
+        fields = MapSummary.Meta.fields + ("labor_contract", "labor_contract_number", "labor_contracts", "version", "items", "quotes", "notes", "orders", "tender_opened_at", "tender_closed_at", "tender_deadline", "buyer")
 
 
     def get_items(self, quotation):
@@ -95,7 +106,31 @@ class VersionWrite(serializers.Serializer):
     version = serializers.IntegerField(min_value=1)
 
 
+class OrderContractSelection(serializers.Serializer):
+    supplier = serializers.IntegerField(min_value=1)
+    contract = serializers.IntegerField(min_value=1)
+
+
+class MapContractWrite(VersionWrite):
+    contract = serializers.IntegerField(min_value=1, allow_null=True)
+
+
+class ExistingOrderLink(serializers.Serializer):
+    order = serializers.IntegerField(min_value=1)
+    previous = serializers.IntegerField(min_value=1, allow_null=True)
+
+
+class OrderLinksWrite(MapContractWrite):
+    orders = ExistingOrderLink(many=True, allow_empty=False)
+
+
+class GenerateOrdersWrite(VersionWrite):
+    contracts = OrderContractSelection(many=True, required=False, default=list)
+
+
 class OfferWrite(serializers.Serializer):
+    icms_rate = serializers.DecimalField(max_digits=7, decimal_places=4, min_value=0, max_value=100, required=False, allow_null=True)
+    ipi_rate = serializers.DecimalField(max_digits=7, decimal_places=4, min_value=0, max_value=100, required=False, allow_null=True)
     item_id = serializers.IntegerField(min_value=1)
     unit_price = serializers.DecimalField(max_digits=14, decimal_places=6, min_value=0, allow_null=True)
     # Campos antigos ainda são aceitos para compatibilidade; o portal não os apresenta.
@@ -118,6 +153,7 @@ class QuoteWrite(serializers.Serializer):
     quoted_on = serializers.DateField(allow_null=True, default=None)
     freight = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0, default=0)
     discount = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0, default=0)
+    other = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0, required=False)
     notes = serializers.CharField(max_length=4000, allow_blank=True, default="")
     offers = OfferWrite(many=True)
 

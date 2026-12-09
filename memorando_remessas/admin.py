@@ -12,6 +12,17 @@ from memorando_remessas.models import (
 )
 
 
+# O histórico e os anexos continuam somente para leitura no Admin.
+# A exceção vale apenas durante a coleta de exclusão de um memorando.
+def _can_delete_memo_related(request, obj):
+    return bool(
+        getattr(request, "_shipment_memo_cascade_delete", False)
+        and request.user.is_superuser
+        and obj is not None
+        and obj.shipment_memo.is_draft
+    )
+
+
 class ShipmentMemoResponsibleInline(admin.TabularInline):
     model = ShipmentMemoResponsible
     extra = 0
@@ -302,6 +313,22 @@ class ShipmentMemoAdmin(admin.ModelAdmin):
         ShipmentMemoFileInline,
         ShipmentMemoHistoryInline,
     ]
+
+    def has_delete_permission(self, request, obj=None):
+        # Mesma regra de status usada pelo serviço de memorandos.
+        return (
+            request.user.is_superuser
+            and super().has_delete_permission(request, obj)
+            and (obj is None or obj.is_draft)
+        )
+
+    def get_deleted_objects(self, objs, request):
+        previous = getattr(request, "_shipment_memo_cascade_delete", False)
+        request._shipment_memo_cascade_delete = self.has_delete_permission(request)
+        try:
+            return super().get_deleted_objects(objs, request)
+        finally:
+            request._shipment_memo_cascade_delete = previous
 
     @admin.display(
         description="Responsável principal",
@@ -696,7 +723,7 @@ class ShipmentMemoFileAdmin(admin.ModelAdmin):
         request,
         obj=None,
     ):
-        return False
+        return _can_delete_memo_related(request, obj)
 
 
 @admin.register(ShipmentMemoHistory)
@@ -811,7 +838,7 @@ class ShipmentMemoHistoryAdmin(admin.ModelAdmin):
         request,
         obj=None,
     ):
-        return False
+        return _can_delete_memo_related(request, obj)
 
 
 @admin.register(ShipmentMemoSequence)

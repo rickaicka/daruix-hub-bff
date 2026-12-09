@@ -53,7 +53,42 @@ class QuotationSyncTests(SimpleTestCase):
         self.assertEqual(self.map.quotes[0]["offers"][0]["unit_price"], "16.00")
         self.assertEqual(self.map.quotes[0]["offers"][0]["price_source"], "TENDER")
 
+    def test_item_tax_provenance(self):
+        self.bid.offer['offers'][0].update(ipi_rate='5', icms_rate='18')
+        merge_supplier_bid(self.map, self.bid)
+        payload = deepcopy(self.map.quotes)
+        payload[0]['offers'][0]['ipi_rate'] = '10'
+        self.map.quotes = merge_buyer_quotes(self.map, payload)
+        self.bid.offer['offers'][0].update(ipi_rate='6', icms_rate='12')
+        merge_supplier_bid(self.map, self.bid)
+        offer = self.map.quotes[0]['offers'][0]
+        self.assertEqual(offer['ipi_rate'], '10')
+        self.assertEqual(offer['icms_rate'], '12')
+        payload = deepcopy(self.map.quotes)
+        payload[0]['offers'][0]['restore_tender'] = True
+        self.map.quotes = merge_buyer_quotes(self.map, payload)
+        self.assertEqual(self.map.quotes[0]['offers'][0]['ipi_rate'], '6')
+
     def test_manual_without_bid_stays_manual(self):
         self.map.tender_bids = _Bids([])
         result = merge_buyer_quotes(self.map, deepcopy(self.map.quotes))
         self.assertEqual(result[0]["offers"][0]["price_source"], "MANUAL")
+
+    def test_null_and_zero_remain_distinct_on_override_and_restore(self):
+        self.bid.offer['offers'][0].update(ipi_rate=None, icms_rate='0')
+        merge_supplier_bid(self.map, self.bid)
+        offer = self.map.quotes[0]['offers'][0]
+        self.assertIsNone(offer['ipi_rate'])
+        self.assertEqual(offer['icms_rate'], '0')
+        payload = deepcopy(self.map.quotes)
+        payload[0]['offers'][0]['ipi_rate'] = '0'
+        self.map.quotes = merge_buyer_quotes(self.map, payload)
+        self.bid.offer['offers'][0]['ipi_rate'] = '5'
+        merge_supplier_bid(self.map, self.bid)
+        self.assertEqual(self.map.quotes[0]['offers'][0]['ipi_rate'], '0')
+        self.bid.offer['offers'][0]['ipi_rate'] = None
+        merge_supplier_bid(self.map, self.bid)
+        payload = deepcopy(self.map.quotes)
+        payload[0]['offers'][0]['restore_tender'] = True
+        self.map.quotes = merge_buyer_quotes(self.map, payload)
+        self.assertIsNone(self.map.quotes[0]['offers'][0]['ipi_rate'])

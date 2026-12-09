@@ -12,6 +12,8 @@ from django.shortcuts import redirect
 from django.urls import reverse
 from django.utils.html import format_html
 
+from accounts.services.approval_limit import can_manage_approval_limit
+
 from accounts.models import (
     Client,
     Employee,
@@ -225,6 +227,22 @@ class UserAdmin(DjangoUserAdmin):
     model = User
     change_password_form = HubAdminPasswordChangeForm
 
+    @admin.display(description="Alçada (R$)", ordering="approval_limit")
+    def alcada(self, obj):
+        return obj.approval_limit
+
+    def get_readonly_fields(self, request, obj=None):
+        fields = list(super().get_readonly_fields(request, obj))
+        if not can_manage_approval_limit(request.user):
+            fields.append('approval_limit')
+        return fields
+
+    def formfield_for_dbfield(self, db_field, request, **kwargs):
+        if db_field.name == 'approval_limit':
+            kwargs.update(label='Alçada (R$)', min_value=0,
+                          help_text='Diferença máxima, em reais, autorizada em cada revisão da OC.')
+        return super().formfield_for_dbfield(db_field, request, **kwargs)
+
     # Exclusao padrao = soft delete. Excecao explicita, apenas no Admin: hard delete.
     actions = ["soft_delete_users", "reactivate_users", "hard_delete_user"]
 
@@ -342,6 +360,7 @@ class UserAdmin(DjangoUserAdmin):
         "is_staff",
         "is_superuser",
         "user_origin",
+        "alcada",
     ]
 
     list_filter = [
@@ -385,6 +404,7 @@ class UserAdmin(DjangoUserAdmin):
                     "user_type",
                     "group",
                     "is_active",
+                    "approval_limit",
                 )
             },
         ),
@@ -408,7 +428,6 @@ class UserAdmin(DjangoUserAdmin):
             "Regras auxiliares legadas",
             {
                 "fields": (
-                    "approval_limit",
                     "can_access_dashboard",
                     "can_access_deductibles",
                 )
@@ -460,6 +479,7 @@ class UserAdmin(DjangoUserAdmin):
                     "group",
                     "password1",
                     "password2",
+                    "approval_limit",
                     "is_active",
                     "is_staff",
                     "is_superuser",

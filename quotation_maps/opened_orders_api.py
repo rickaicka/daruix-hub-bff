@@ -38,10 +38,10 @@ def _legacy_rows():
 
 
 def _hub_rows():
-    qs = PurchaseOrder.objects.select_related('quotation_map__requisition__proposal').order_by('-created_at', '-id')
+    qs = PurchaseOrder.objects.select_related('proposal', 'quotation_map').order_by('-created_at', '-id')
     result = []
-    for order in qs.iterator():
-        proposal = order.quotation_map.requisition.proposal
+    for order in qs.filter(delivered_at__isnull=True).iterator():
+        proposal = order.proposal
         snapshot = order.supplier_snapshot or {}
         name = (snapshot.get('name') or snapshot.get('trade_name') or '') if isinstance(snapshot, dict) else str(snapshot)
         result.append({
@@ -54,7 +54,7 @@ def _hub_rows():
             'dt_delivery': order.promised_delivery_at.strftime('%d/%m/%Y') if order.promised_delivery_at else '',
             'buy_order_value': str(order.total),
             'supplier': name,
-            'description': f'Mapa de Cotação {order.quotation_map.code}',
+            'description': f'Mapa de Cotação {order.quotation_map.code}' if order.quotation_map else 'OC avulsa',
             'status': 'Gerada',
             'status_label': 'Gerada',
         })

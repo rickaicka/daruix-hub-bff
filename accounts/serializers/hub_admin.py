@@ -1,5 +1,6 @@
 from django.contrib.auth import get_user_model
 from rest_framework import serializers
+from accounts.services.approval_limit import can_manage_approval_limit
 
 from accounts.models import (
     Client,
@@ -27,6 +28,15 @@ class HubAdminOptionsSerializer(serializers.Serializer):
 
 
 class AdminUserSerializer(serializers.ModelSerializer):
+    approval_limit = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=0, required=False, label='Alçada (R$)')
+
+    def validate_approval_limit(self, value):
+        request = self.context.get('request')
+        current = self.instance.approval_limit if self.instance else 0
+        if value != current and not can_manage_approval_limit(getattr(request, 'user', None)):
+            raise serializers.ValidationError('Sem permissão para alterar a alçada.')
+        return value
+
     password = serializers.CharField(
         write_only=True,
         required=False,

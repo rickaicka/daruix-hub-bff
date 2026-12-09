@@ -1,4 +1,4 @@
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 
 from django.db import transaction
 from django.db.models import Q
@@ -14,10 +14,11 @@ from rest_framework.response import Response
 from django.http import HttpResponse
 from django.utils.http import content_disposition_header
 from .order_pdf import order_context, render as render_order_pdf
-from .models import PurchaseOrderDocument, PurchaseOrder, QuotationMap, Supplier
-from .serializers import MapRead, MapSummary, MapWrite, SupplierRead, SupplierWrite, TenderPublish, VersionWrite
+from .models import LaborContract, PurchaseOrderDocument, PurchaseOrder, QuotationMap, Supplier
+from .serializers import OrderLinksWrite, MapContractWrite, GenerateOrdersWrite, MapRead, MapSummary, MapWrite, SupplierRead, SupplierWrite, TenderPublish, VersionWrite
 from .services import can_manage, resolve_ready
 from .quote_sync import merge_buyer_quotes
+from .order_calculation import declared_rate, RATE_FIELDS, line_amounts, order_amounts
 from .invitations import invite_selected, send_invitations, close_expired_tenders, close_expired_tender, resend_invitation
 from .outcome_notifications import prepare_outcome_notifications, dispatch_outcome_notifications
 
@@ -81,8 +82,7 @@ class SupplierRegistryView(mixins.CreateModelMixin, mixins.ListModelMixin, mixin
 
 
 def price_for(item, offer):
-    return (Decimal(item["quantity"]) * Decimal(offer["unit_price"]) *
-            (item["period"] or 1)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return Decimal(line_amounts(item["quantity"], offer["unit_price"], item.get("period"))["total"])
 
 
 def validate_quotes(quotation, quotes):
@@ -119,7 +119,8 @@ def validate_quotes(quotation, quotes):
                     raise ValidationError(f"Quantidade insuficiente para {item['description']}.")
                 selected_items.add(item_id)
             offers.append(dict(offer, unit_price=str(price) if price is not None else None,
-                               available_quantity=str(available) if available is not None else None))
+                               available_quantity=str(available) if available is not None else None,
+                               **{k: declared_rate(offer[k]) for k in RATE_FIELDS if k in offer}))
         terms = {key: quote[key] for key in ("payment", "delivery", "notes")}
         # Novos fornecedores: usar as condições do cadastro como padrão.
         # Em mapas já existentes, preservar exatamente os valores recebidos,
@@ -129,6 +130,8 @@ def validate_quotes(quotation, quotes):
             terms["delivery"] = terms["delivery"] or supplier.delivery_terms[:255]
         terms.update(quoted_on=quote["quoted_on"].isoformat() if quote["quoted_on"] else None,
                      freight=str(quote["freight"]), discount=str(quote["discount"]))
+        if "other" in quote:
+            terms["other"] = str(quote["other"])
         normalized.append(dict(supplier=supplier_snapshot, offers=offers, **terms))
     return normalized
 
@@ -138,15 +141,18 @@ def order_data(quotation):
     for quote in quotation.quotes:
         lines = [
             dict(items[offer["item_id"]], unit_price=offer["unit_price"], brand=offer["brand"],
-                 quote_notes=offer["notes"], total=str(price_for(items[offer["item_id"]], offer)))
+                 quote_notes=offer["notes"], **line_amounts(items[offer["item_id"]]["quantity"], offer["unit_price"],
+                      items[offer["item_id"]].get("period"), offer.get("icms_rate"), offer.get("ipi_rate")))
             for offer in quote["offers"] if offer["selected"]
         ]
         if not lines:
             continue
         terms = {key: value for key, value in quote.items() if key not in ("supplier", "offers", "validity")}
-        total = sum(Decimal(line["total"]) for line in lines) + Decimal(terms["freight"]) - Decimal(terms["discount"])
-        if total < 0:
-            raise ValidationError(f"Desconto superior ao total de {quote['supplier']['name']}.")
+        try:
+            totals, total = order_amounts(lines, terms)
+        except ValueError as exc:
+            raise ValidationError(f"Total inválido de {quote['supplier']['name']}: {exc}") from exc
+        terms.update(totals)
         yield dict(supplier_id=quote["supplier"]["id"], supplier_snapshot=quote["supplier"],
                    lines=lines, terms=terms, total=total)
 
@@ -200,6 +206,72 @@ class MapView(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Generic
         quotation.status = status
         quotation.version += 1
         quotation.save(update_fields=["status", "version", "quotes", "notes", "tender_opened_at", "tender_closed_at", "tender_deadline"])
+        return Response(MapRead(quotation).data)
+
+    @action(detail=True, methods=["get"], url_path="contract-options")
+    def contract_options(self, request, pk=None):
+        quotation = self.get_object()
+        rows = LaborContract.objects.filter(
+            proposal__code__iexact=quotation.requisition.proposal.code
+        )
+        if quotation.status == Status.CANCELLED:
+            rows = rows.none()
+        search = request.query_params.get("search", "").strip()
+        if search:
+            rows = rows.filter(
+                Q(number__icontains=search) | Q(service__icontains=search) |
+                Q(supplier__name__icontains=search) | Q(supplier__trade_name__icontains=search) |
+                Q(supplier__contact__icontains=search)
+            )
+        rows = rows.order_by("number", "pk").values("id", "number", "service", "supplier__name")
+        page = self.paginate_queryset(rows)
+        return self.get_paginated_response(page)
+
+    @action(detail=True, methods=["patch"], url_path="labor-contract")
+    @transaction.atomic
+    def set_contract(self, request, pk=None):
+        quotation, data = self._locked(pk, request, MapContractWrite)
+        if quotation.status not in (Status.READY, Status.DRAFT, Status.FINAL):
+            raise Conflict("O mapa está encerrado.")
+        selected = data["contract"]
+        if selected is not None:
+            contract = LaborContract.objects.select_for_update().filter(
+                pk=selected, proposal__code__iexact=quotation.requisition.proposal.code
+            ).first()
+            if contract is None:
+                raise ValidationError({"detail": "Selecione um contrato do PC deste mapa."})
+        quotation.labor_contract_id = selected
+        quotation.version += 1
+        quotation.save(update_fields=["labor_contract", "version"])
+        return Response(MapRead(quotation).data)
+
+    @action(detail=True, methods=["patch"], url_path="order-contracts")
+    @transaction.atomic
+    def order_contracts(self, request, pk=None):
+        quotation, data = self._locked(pk, request, OrderLinksWrite, allow_ordered=True)
+        if quotation.status != Status.ORDERED or quotation.version != data["version"]:
+            raise Conflict("O mapa foi alterado. Reabra-o para conferir as OCs.")
+        selected = data["contract"]
+        previous = {item["order"]: item["previous"] for item in data["orders"]}
+        if len(previous) != len(data["orders"]):
+            raise ValidationError({"detail": "Há OCs repetidas na seleção."})
+        contract_ids = set(previous.values()) | {selected}
+        contract_ids.discard(None)
+        locked = set(LaborContract.objects.select_for_update().filter(
+            pk__in=contract_ids, proposal__code__iexact=quotation.requisition.proposal.code
+        ).order_by("pk").values_list("pk", flat=True))
+        if locked != contract_ids:
+            raise Conflict("Confira os contratos disponíveis para este PC.")
+        orders = list(PurchaseOrder.objects.select_for_update().filter(
+            quotation_map=quotation, pk__in=previous
+        ).order_by("pk"))
+        if len(orders) != len(previous):
+            raise ValidationError({"detail": "Selecione apenas OCs deste mapa."})
+        if any(order.labor_contract_id != previous[order.pk] for order in orders):
+            raise Conflict("O vínculo de uma OC mudou. Reabra o mapa antes de salvar.")
+        changed = [order for order in orders if order.labor_contract_id != selected]
+        if changed:
+            raise ValidationError("Solicite autorização de alteração na tela de Ordens de Compra para modificar o contrato de uma OC emitida.")
         return Response(MapRead(quotation).data)
 
     @transaction.atomic
@@ -282,38 +354,31 @@ class MapView(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Generic
     @action(detail=True, methods=["post"], url_path="generate-orders")
     @transaction.atomic
     def generate_orders(self, request, pk=None):
-        quotation, _ = self._locked(pk, request, allow_ordered=True)
+        quotation, payload = self._locked(pk, request, GenerateOrdersWrite, allow_ordered=True)
         if quotation.status == Status.ORDERED:
             return Response(MapRead(quotation).data)
         if quotation.status != Status.FINAL:
             raise Conflict("Finalize o mapa antes de gerar ordens de compra.")
-        from commercial.models import Proposal
-        # Serializa a sequência de uma mesma PC mesmo entre mapas distintos.
-        proposal = Proposal.objects.select_for_update().get(pk=quotation.requisition.proposal_id)
-        from .order_numbering import make_order_code, legacy_last_sequence
-        # A transação mantém lock da PC e serializa a emissão concorrente.
-        # O marco legado precisa considerar TODAS as OCs, não apenas abertas.
+        rows = list(order_data(quotation))
+        choices = {entry["supplier"]: entry["contract"] for entry in payload["contracts"]}
+        if len(choices) != len(payload["contracts"]) or choices.keys() - {row["supplier_id"] for row in rows}:
+            raise ValidationError({"detail": "Seleção de contrato inválida para as OCs deste mapa."})
+        contract_ids = set(choices.values())
+        available = set(LaborContract.objects.select_for_update()
+                        .filter(pk__in=contract_ids, proposal__code__iexact=quotation.requisition.proposal.code)
+                        .order_by("pk").values_list("pk", flat=True))
+        if available != contract_ids:
+            raise ValidationError({"detail": "O contrato selecionado não pertence mais ao PC. Reabra o mapa."})
+        from .order_numbering import allocate_order_codes
+        proposal = quotation.requisition.proposal
         try:
-            sequence = legacy_last_sequence(proposal.code)
+            codes = allocate_order_codes(proposal.pk, len(rows))
         except ValueError as exc:
             raise Conflict(str(exc)) from exc
-        existing = list(PurchaseOrder.objects.filter(
-            quotation_map__requisition__proposal=proposal
-        ).values_list('code', flat=True))
-        prefix = f'OC{proposal.code.removeprefix("PC")}'
-        numbers = [int(code[len(prefix):]) for code in existing
-                   if code and code.startswith(prefix) and len(code) == len(prefix) + 3
-                   and code[len(prefix):].isdigit()]
-        sequence = max([sequence, *numbers])
         from .delivery_deadlines import parse_delivery_terms, expected_delivery_date
         creation_date = timezone.localdate()
         orders = []
-        for data in order_data(quotation):
-            sequence += 1
-            try:
-                code = make_order_code(proposal.code, sequence)
-            except ValueError as exc:
-                raise Conflict(str(exc)) from exc
+        for code, data in zip(codes, rows):
             delivery = parse_delivery_terms(data["terms"].get("delivery"))
             promised_date = None
             if delivery is not None:
@@ -322,9 +387,14 @@ class MapView(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Generic
                 # Prazo estruturado preservado na OC, mesmo que o campo legível mude.
                 data["terms"].update(delivery_days=days, delivery_day_type=day_type)
             orders.append(PurchaseOrder(
-                quotation_map=quotation, code=code, promised_delivery_at=promised_date, **data
+                quotation_map=quotation, proposal=proposal, issuer=quotation.buyer or request.user,
+                code=code, promised_delivery_at=promised_date,
+                labor_contract_id=choices.get(data["supplier_id"]), **data
             ))
         PurchaseOrder.objects.bulk_create(orders)
+        if contract_ids:
+            from django.db.models import F
+            LaborContract.objects.filter(pk__in=contract_ids).update(version=F("version") + 1)
         for order in quotation.orders.select_related(
             "quotation_map__buyer", "quotation_map__requisition__proposal__party",
             "quotation_map__requisition__proposal__work_address", "labor_contract",
@@ -338,15 +408,20 @@ class MapView(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Generic
         return response
 
 
-class PurchaseOrderDeliveryView(viewsets.GenericViewSet):
-    """Registro de datas reais para pontuação de pontualidade: somente Compras."""
-    permission_classes = [ManageQuotations]
+from .manual_orders import ManualOrderActions, OrderPermission
+
+
+class PurchaseOrderDeliveryView(ManualOrderActions, viewsets.GenericViewSet):
+    """Ordens do Hub: emissão avulsa, consulta, PDF e entrega."""
+    permission_classes = [OrderPermission]
+    pagination_class = Pagination
     lookup_value_regex = r"[0-9]+"
 
     @action(detail=True, methods=["get"], url_path="pdf")
     def pdf(self, request, pk=None):
         order = get_object_or_404(PurchaseOrder, pk=pk)
-        content = render_order_pdf(order_context(order))
+        document = PurchaseOrderDocument.objects.filter(order=order).first() if order.revision > 1 else None
+        content = bytes(document.content) if document else render_order_pdf(order_context(order))
         response = HttpResponse(content, content_type="application/pdf")
         response["Cache-Control"] = "private, no-store"
         response["Content-Disposition"] = content_disposition_header(True, f"{order.code}.pdf")
@@ -364,6 +439,8 @@ class PurchaseOrderDeliveryView(viewsets.GenericViewSet):
         form = DeliveryDates(data=request.data)
         form.is_valid(raise_exception=True)
         order = get_object_or_404(PurchaseOrder.objects.select_for_update(), pk=pk)
+        if "promised_delivery_at" in form.validated_data and form.validated_data["promised_delivery_at"] != order.promised_delivery_at:
+            raise ValidationError("Solicite autorização de alteração da OC para modificar a previsão de entrega.")
         for field, value in form.validated_data.items():
             setattr(order, field, value)
         if not form.validated_data:

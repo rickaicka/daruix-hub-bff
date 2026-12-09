@@ -4,6 +4,7 @@ The submitted TenderBid.offer is immutable by buyer actions; QuotationMap.quotes
 an independently editable comparison. All functions work on JSON snapshots.
 """
 from copy import deepcopy
+from .order_calculation import RATE_FIELDS, declared_rate, decimal
 
 
 def _price(value):
@@ -39,9 +40,14 @@ def merge_supplier_bid(quotation, bid):
             if not previous.get("manual_notes_override", False):
                 previous["notes"] = offered.get("notes", "")
             previous["price_source"] = "ADJUSTED"
+        for field in RATE_FIELDS:
+            incoming_rate = declared_rate(offered.get(field))
+            previous["tender_" + field] = incoming_rate
+            if not previous.get("manual_" + field + "_override", False):
+                previous[field] = incoming_rate
         # Do not overwrite selected, buyer notes or items not included in this bid.
     # Commercial terms follow the supplier unless the buyer edited them separately.
-    for field in ("payment", "delivery", "freight", "discount", "notes"):
+    for field in ("payment", "delivery", "freight", "discount", "notes", "other"):
         key = "manual_terms_" + field
         if not existing.get(key, False) and field in incoming:
             existing[field] = incoming[field]
@@ -86,7 +92,24 @@ def merge_buyer_quotes(quotation, incoming_quotes):
             else:
                 offer["manual_override"] = False
                 offer["price_source"] = "MANUAL"
-        for field in ("payment", "delivery", "freight", "discount", "notes"):
+            for field in RATE_FIELDS:
+                tender_rate = declared_rate(from_bid.get(field)) if from_bid else declared_rate(old.get("tender_" + field))
+                offer["tender_" + field] = tender_rate
+                key = "manual_" + field + "_override"
+                previous_rate = declared_rate(old.get(field))
+                current_rate = declared_rate(offer.get(field, previous_rate))
+                has_bid = from_bid is not None or bool(old.get("tender_updated_at")) or tender_price is not None
+                changed = ((current_rate is None) != (previous_rate is None) or
+                           decimal(current_rate) != decimal(previous_rate))
+                if restore and has_bid:
+                    current_rate = tender_rate
+                    offer[key] = False
+                else:
+                    offer[key] = bool(old.get(key)) or (has_bid and changed)
+                offer[field] = current_rate
+        if "other" not in quote:
+            quote["other"] = previous.get("other", "0")
+        for field in ("payment", "delivery", "freight", "discount", "notes", "other"):
             key = "manual_terms_" + field
             quote[key] = bool(previous.get(key, False)) or (
                 field in previous and str(quote.get(field)) != str(previous.get(field))

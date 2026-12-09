@@ -91,10 +91,10 @@ class LaborContractView(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewse
                 Q(contact__icontains=search) | Q(document__icontains=search)
             ).order_by("name", "pk")
             return Response(list(rows.values("id", "name", "trade_name", "contact")[:30]))
-        if not all(params.get(k, "").isdigit() for k in ("proposal", "supplier")):
+        if not params.get("proposal", "").isdigit():
             return Response([])
-        rows = PurchaseOrder.objects.filter(labor_contract__isnull=True, supplier_id=params["supplier"],
-                                            quotation_map__requisition__proposal_id=params["proposal"],
+        rows = PurchaseOrder.objects.filter(labor_contract__isnull=True,
+                                            proposal_id=params["proposal"],
                                             code__icontains=search)
         return Response([order_summary(o) for o in rows.select_related("supplier").order_by("-pk")[:30]])
 
@@ -115,22 +115,24 @@ class LaborContractView(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewse
             return Response({"detail": "Contrato alterado. Reabra o cadastro."}, status=409)
         # Serializa a numeração por PC, inclusive na criação concorrente.
         Proposal.objects.select_for_update().get(pk=data["proposal"].pk)
+        if obj and obj.proposal_id != data["proposal"].pk and (obj.quotation_maps.exists() or obj.orders.exists()):
+            raise serializers.ValidationError({"proposal": "Contrato vinculado a um mapa deste PC."})
         data["number"] = contract_number(data["proposal"].code, data["supplier"].contact)
         duplicates = LaborContract.objects.filter(proposal=data["proposal"], number=data["number"])
         if duplicates.exclude(pk=pk).exists():
             raise serializers.ValidationError({"number": "Número já cadastrado neste PC."})
         ids = set(data.pop("order_ids"))
         orders = list(PurchaseOrder.objects.select_for_update(of=("self",)).filter(pk__in=ids)
-                      .select_related("quotation_map__requisition").order_by("pk"))
+                      .order_by("pk"))
         for order in orders:
             if (order.labor_contract_id not in (None, getattr(obj, "pk", None))
-                    or order.supplier_id != data["supplier"].pk
-                    or order.quotation_map.requisition.proposal_id != data["proposal"].pk):
+                    or order.proposal_id != data["proposal"].pk):
                 raise serializers.ValidationError({"orders": "OC incompatível ou vinculada a outro contrato."})
         if len(orders) != len(ids):
             raise serializers.ValidationError({"orders": "OC inexistente."})
+        existing_ids = set(obj.orders.values_list("pk",flat=True)) if obj else set()
+        if ids != existing_ids:
+            raise serializers.ValidationError({"orders": "Vínculos de OCs emitidas exigem autorização na tela de Ordens de Compra. Salve o contrato sem alterar os vínculos."})
         data["adjustments"] = Adjustment(data["adjustments"], many=True).data
         contract = serializer.save(version=(obj.version + 1 if obj else 1))
-        contract.orders.exclude(pk__in=ids).update(labor_contract=None)
-        PurchaseOrder.objects.filter(pk__in=ids).update(labor_contract=contract)
         return Response(ContractData(contract).data, status=200 if obj else 201)
