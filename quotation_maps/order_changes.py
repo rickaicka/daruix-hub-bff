@@ -49,12 +49,18 @@ def name(user):
 
 
 def change_summary(c):
+    # Before a revision is submitted, show the requester's CURRENT limit, not
+    # the viewer's limit. Historical submissions use the persisted snapshot.
+    current_limit = None
+    if c.status in (S.PENDING, S.APPROVED) and c.approval_limit_used is None:
+        current_limit = str(max(Decimal('0.00'), c.requester.approval_limit or Decimal('0.00')))
     return dict(id=c.pk, status=c.status, reason=c.reason, decision_note=c.decision_note,
                 base_revision=c.base_revision, requester=name(c.requester), decided_by=name(c.decided_by),
                 requested_at=c.requested_at, decided_at=c.decided_at, applied_at=c.applied_at, cancelled_by=name(c.cancelled_by), cancelled_at=c.cancelled_at,
                 before_total=c.before.get('total'), after_total=(c.after or {}).get('total'),
                 proposed_total=(c.proposed or {}).get('total'), revision_delta=str(c.revision_delta) if c.revision_delta is not None else None,
                 approval_limit_used=str(c.approval_limit_used) if c.approval_limit_used is not None else None,
+                requester_approval_limit=current_limit,
                 final_decided_by=name(c.final_decided_by), final_decided_at=c.final_decided_at, final_decision_note=c.final_decision_note)
 
 
@@ -126,7 +132,9 @@ def notify_change(change, event, actor):
                 resolve(module='ordens-compra',resource_type='purchase_order_change',resource_id=change.pk,event='oc.change.'+old)
         def brl(value):
             return 'R$ '+format(Decimal(str(value)),',.2f').translate(str.maketrans(',.','.,'))
-        message=order.code
+        message=f'{order.code} · Solicitante: {name(change.requester)}'
+        if event == 'requested':
+            message += f" · Alçada atual: {brl(max(Decimal('0.00'), change.requester.approval_limit or Decimal('0.00')))}"
         if change.proposed:
             message += f" · {brl(change.before['total'])} → {brl(change.proposed['total'])} · Diferença: {brl(change.revision_delta)} · Alçada: {brl(change.approval_limit_used)}"
         if event=='review_rejected' and change.final_decision_note:

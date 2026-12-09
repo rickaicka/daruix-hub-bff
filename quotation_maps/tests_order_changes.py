@@ -88,6 +88,30 @@ class OrderRevisionTests(TestCase):
         self.assertFalse(HubNotification.objects.filter(event='oc.change.review_requested',resolved_at__isnull=True).exists())
         self.assertEqual(self.call(self.admin,'decide-change',{'change_id':cid,'decision':'APPROVE','expected_status':'REVIEW'}).status_code,409)
 
+    def test_change_summary_uses_requester_limit_and_preserves_submitted_limit(self):
+        self.board.approval_limit=Decimal('9999.00');self.board.save(update_fields=['approval_limit'])
+        r=self.call(self.buyer,'request-change',{'reason':'Teste de alçada'})
+        self.assertEqual(r.status_code,200,r.data)
+        cid=r.data['change']['id']
+        r=self.call(self.board,'decide-change',{'change_id':cid,'decision':'APPROVE'})
+        self.assertEqual(r.status_code,200,r.data)
+        self.assertEqual(r.data['change']['requester'],'buyer')
+        self.assertEqual(r.data['change']['requester_approval_limit'],'115.00')
+        self.assertEqual(r.data['change']['approval_limit_used'],None)
+        self.assertEqual(r.data['change']['proposed_total'],None)
+        with patch('quotation_maps.order_changes.render',return_value=b'%PDF-revised'):
+            r=self.call(self.buyer,'apply-change',self.body(cid))
+        self.assertEqual(r.status_code,200,r.data)
+        self.buyer.approval_limit=Decimal('999.00');self.buyer.save(update_fields=['approval_limit'])
+        client=APIClient();client.force_authenticate(self.board)
+        r=client.get(reverse('quotation-purchase-order-detail',args=[self.order.pk]))
+        self.assertEqual(r.status_code,200,r.data)
+        c=next(c for c in r.data['changes'] if c['id']==cid)
+        self.assertEqual(c['approval_limit_used'],'115.00')
+        self.assertIsNone(c['requester_approval_limit'])
+        self.assertEqual(c['revision_delta'],'115.00')
+        self.assertEqual(c['proposed_total'],'215.00')
+
     def test_rejection_and_delivered(self):
         r=self.call(self.buyer,'request-change',{'reason':'Teste'});cid=r.data['change']['id']
         self.assertEqual(self.call(self.admin,'decide-change',{'change_id':cid,'decision':'REJECT','note':'Não autorizado'}).status_code,200)
