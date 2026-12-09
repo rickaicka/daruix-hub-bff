@@ -3,6 +3,7 @@ name: Build Docker - Homologacao
 on:
   push:
     branches: [homol]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,6 +14,8 @@ concurrency:
 
 jobs:
   publish:
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     if: github.ref == 'refs/heads/homol'
     runs-on: ubuntu-latest
     permissions:
@@ -27,6 +30,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/build-push-action@v6
+        id: build
         with:
           context: .
           file: ./Dockerfile
@@ -39,3 +43,62 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha,scope=homol
           cache-to: type=gha,mode=max,scope=homol
+
+  deploy:
+    name: Deploy BFF HML
+    needs: publish
+    if: github.ref == 'refs/heads/homol'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: homol
+    steps:
+      - name: Verificar identidade SSH e realizar deploy
+        env:
+          HML_HOST: ${{ secrets.HML_VPS_HOST }}
+          HML_USER: ${{ secrets.HML_VPS_USER }}
+          HML_PORT: ${{ secrets.HML_VPS_PORT }}
+          HML_KEY: ${{ secrets.HML_VPS_SSH_KEY }}
+          IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          : "${HML_HOST:?Secret HML_VPS_HOST ausente}"
+          : "${HML_USER:?Secret HML_VPS_USER ausente}"
+          : "${HML_PORT:?Secret HML_VPS_PORT ausente}"
+          : "${HML_KEY:?Secret HML_VPS_SSH_KEY ausente}"
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$HML_PORT" =~ ^[0-9]+$ ]]
+          umask 077
+          sshdir="$(mktemp -d)"
+          trap 'rm -rf "$sshdir"' EXIT
+          printf '%s\n' "$HML_KEY" | tr -d '\r' > "$sshdir/key"
+          ssh-keygen -y -P '' -f "$sshdir/key" > /dev/null
+          ssh-keyscan -T 10 -p "$HML_PORT" -t ed25519 "$HML_HOST" > "$sshdir/scan" 2>/dev/null
+          expected='SHA256:5PMmoD2uW6V406XLTnVtACa6236J5qTZSN38pba4uk0'
+          : > "$sshdir/known_hosts"
+          while read -r host keytype key rest; do
+            [[ "$keytype" == ssh-ed25519 ]] || continue
+            printf '%s %s\n' "$keytype" "$key" > "$sshdir/host.pub"
+            actual="$(ssh-keygen -lf "$sshdir/host.pub" -E sha256 | awk '{print $2}')"
+            if [[ "$actual" == "$expected" ]]; then
+              printf 'daruix-homol %s %s\n' "$keytype" "$key" > "$sshdir/known_hosts"
+              break
+            fi
+          done < "$sshdir/scan"
+          test -s "$sshdir/known_hosts" || { echo '::error::Fingerprint SSH divergente.'; exit 1; }
+          echo 'Identidade SSH verificada.'
+          ssh_options=(
+            -i "$sshdir/key"
+            -p "$HML_PORT"
+            -o IdentitiesOnly=yes
+            -o BatchMode=yes
+            -o StrictHostKeyChecking=yes
+            -o HostKeyAlias=daruix-homol
+            -o HostKeyAlgorithms=ssh-ed25519
+            -o UserKnownHostsFile="$sshdir/known_hosts"
+            -o ConnectTimeout=15
+            -o ServerAliveInterval=15
+            -o ServerAliveCountMax=3
+          )
+          ssh -n "${ssh_options[@]}" "$HML_USER@$HML_HOST" check
+          ssh -n "${ssh_options[@]}" "$HML_USER@$HML_HOST" "deploy bff $IMAGE_DIGEST $GITHUB_SHA"
