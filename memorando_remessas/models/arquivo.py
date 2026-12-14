@@ -41,6 +41,12 @@ class ShipmentMemoFile(models.Model):
         verbose_name="Memorando",
     )
 
+    invoice = models.OneToOneField(
+        'memorando_remessas.ShipmentMemoInvoice',
+        null=True, blank=True, on_delete=models.CASCADE,
+        related_name='original_attachment',
+    )
+
     file = models.FileField(
         upload_to=shipment_memo_file_upload_to,
         max_length=500,

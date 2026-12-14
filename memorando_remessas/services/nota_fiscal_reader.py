@@ -2,6 +2,7 @@
 
 O resultado é uma sugestão para conferência humana; não valida situação fiscal.
 """
+from memorando_remessas.services.nota_fiscal_runtime import ocr as _budgeted_ocr
 import os
 import re
 from datetime import date, datetime
@@ -66,7 +67,7 @@ def _read_image(upload):
     image = image.convert('RGB')
     image = ImageEnhance.Contrast(ImageOps.grayscale(image)).enhance(1.5)
     try:
-        text = pytesseract.image_to_string(image, lang='por+eng', config='--psm 3')
+        text = _budgeted_ocr(image, lang='por+eng', config='--psm 3')
     except pytesseract.TesseractNotFoundError as exc:
         raise RuntimeError('Executável Tesseract não encontrado no servidor.') from exc
     except pytesseract.TesseractError as exc:
@@ -148,6 +149,105 @@ def _read_national_nfse(info):
     }
 
 
+# Metadados fiscais: preservar a associação entre rótulo e valor em PDFs
+# tabulares e nas diferentes passagens do OCR. Não inferir pelo nome do arquivo.
+_DATE_TOKEN = r'(?:\d{1,2}[/.-]\d{1,2}[/.-]\d{4}|\d{4}-\d{2}-\d{2})(?!\d)'
+_NUMBER_TOKEN = r'(?:\d{1,3}(?:\.\d{3}){1,3}|\d{1,12})(?![\d.,/:-])'
+_DATE_LABEL = (r'\b(?:DATA\s*(?:(?:E|/)\s*HORA\s*)?(?:D[AE]\s+)?EMISSAO'
+               r'(?:\s+D[AE]\s+(?:NFS\s*-?\s*E|NF\s*-?\s*E|NOTA(?:\s+FISCAL(?:\s+DE\s+SERVICOS?)?)?))?'
+               r'|EMITID[AO]\s+EM|EMISSAO\s+D[AE]\s+(?:NFS\s*-?\s*E|NF\s*-?\s*E|NOTA(?:\s+FISCAL)?)'
+               r'|EMISSAO(?=\s*[:=]|\s*$))\b')
+_NUMBER_LABEL = (r'\b(?:NUMERO\s*(?:/\s*SERIE|(?:D[AE]|DO)\s+(?:NOTA(?:\s+FISCAL(?:\s+DE\s+SERVICO(?:S)?)?)?|NFS\s*-?\s*E|NF\s*-?\s*E?|DOCUMENTO\s+FISCAL))'
+                 r'|N[º°O.]\s*(?:D[AE]\s+)?(?:NOTA(?:\s+FISCAL)?|NFS\s*-?\s*E|NF\s*-?\s*E?)'
+                 r'|(?:NFS\s*-?\s*E|NF\s*-?\s*E?|NOTA\s+FISCAL)\s*(?:N[º°O.]|NUMERO))')
+
+
+def _metadata_text(text):
+    import unicodedata
+    return ''.join(c for c in unicodedata.normalize('NFD', text.upper()) if not unicodedata.combining(c))
+
+
+def _label_values(text, label, token):
+    """Return only values beside a label or immediately below its column."""
+    lines = _metadata_text(text).expandtabs(4).splitlines()
+    candidates = []
+    for index, line in enumerate(lines):
+        for match in re.finditer(label, line, re.I):
+            # A data de emissão da DPS não é a data da nota autorizada.
+            if re.match(r'\s+D[AE]\s+DPS\b', line[match.end():]):
+                continue
+            tail = line[match.end():]
+            direct = re.match(r'\s*[:#=º°-]*\s*(' + token + r')', tail)
+            if direct:
+                candidates.append(direct.group(1))
+                continue
+            # Inline labels followed by another column: use its start as bound.
+            # Do not jump over a nonempty value or other inline text.
+            other = re.match(r'([ :#=º°-]*?)(?:\s{2,})(?=\S)', tail)
+            if tail.strip(' :#=º°-') and not other:
+                continue
+            end = match.end() + other.end() if other else len(line)
+            following = next((v for v in lines[index+1:index+3] if v.strip()), '')
+            if not following:
+                continue
+            # Single label on its own row: only accept a value at the start.
+            if not line[:match.start()].strip() and not other:
+                value = re.match(r'\s*(' + token + r')', following)
+                if value:
+                    candidates.append(value.group(1))
+                continue
+            # Layout mode retains columns. Match the value in the label's column,
+            # not a number/date in another cell of the same row.
+            start = match.start()
+            for value in re.finditer(r'(?<![\d./:-])(?:' + token + r')', following):
+                if max(0, start - 2) <= value.start() < end and not following[max(0,start-2):value.start()].strip():
+                    candidates.append(value.group())
+                    break
+    return candidates
+
+
+def _valid_issue_date(value):
+    if not value:
+        return None
+    try:
+        if re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
+            return date.fromisoformat(value).isoformat()
+        return datetime.strptime(re.sub(r'[.-]', '/', value), '%d/%m/%Y').date().isoformat()
+    except (ValueError, TypeError):
+        return None
+
+
+def _fiscal_metadata(text):
+    dates = {_valid_issue_date(v) for v in _label_values(text, _DATE_LABEL, _DATE_TOKEN)} - {None}
+    numbers = _label_values(text, _NUMBER_LABEL, _NUMBER_TOKEN)
+    # Número/Série aceita a barra apenas quando seguida de série explícita,
+    # nunca quando ela fizer parte de uma data.
+    series_numbers = _label_values(text, r'\bNUMERO\s*/\s*SERIE\b',
+                                    r'\d{1,12}(?=\s*/\s*[A-Z][A-Z0-9]{0,3}\b)')
+    numbers.extend(series_numbers)
+    normalized = _metadata_text(text)
+    # NFS-e may print just its type and number on separate lines.
+    if re.search(r'\b(?:NFS\s*-?\s*E|DANFS|NOTA FISCAL DE SERVI)', normalized):
+        numbers += re.findall(r'(?m)^\s*NFS\s*-?\s*E[ \t]*[:#]?[ \t]*(?:\n[ \t]*)?(' + _NUMBER_TOKEN + r')[ \t]*$', normalized)
+    # DANFE: abbreviated Nº followed by a number, only in the fiscal header.
+    if re.search(r'\bDANFE\b', normalized):
+        head = re.split(r'\bDESTINATARIO\b', normalized, maxsplit=1)[0]
+        numbers += _label_values(head, r'(?m)^\s*N[º°O.]', _NUMBER_TOKEN)
+    normalized_numbers = {re.sub(r'\D', '', v) for v in numbers}
+    # Leading zeroes can differ between the receipt and the main document.
+    identities = {v.lstrip('0') or '0' for v in normalized_numbers}
+    number = max(normalized_numbers, key=len) if len(identities) == 1 else ''
+    return {'number': number, 'issue_date': next(iter(dates)) if len(dates) == 1 else None}
+
+
+def _enrich_metadata(text, result):
+    fields = _fiscal_metadata(text)
+    for key in ('number', 'issue_date'):
+        if not result.get(key) and fields.get(key):
+            result[key] = fields[key]
+    return result
+
+
 def read_invoice(upload):
     name = upload.name.lower()
     if name.endswith('.xml'):
@@ -180,11 +280,14 @@ def read_invoice(upload):
         raise ValueError('Formato não suportado. Envie XML, PDF, JPG, PNG ou WEBP.')
     else:
         result = _read_image(upload)
-    match = re.search(
-        r'\b(?:data(?:\s+e\s+hora)?\s+(?:d[ae]\s+)?emiss[ãa]o|emitida\s+em)\s*[:\-]?\s*(\d{2}/\d{2}/\d{4})\b',
-        result.get('raw_text') or '', re.I,
-    )
-    result['issue_date'] = _issue_date(match[1]) if match else None
+    _enrich_metadata(result.get('raw_text') or '', result)
+    # Não sobrescrever datas recuperadas em passagens anteriores de OCR.
+    result.setdefault('issue_date', None)
+    warnings = result.setdefault('warnings', [])
+    if result.get('number'):
+        warnings[:] = [w for w in warnings if not ('número' in w.lower() and ('identific' in w.lower() or 'reconhec' in w.lower()))]
+    if not result.get('issue_date'):
+        warnings.append('Não foi possível identificar a data de emissão; confira e preencha manualmente.')
     return result
 
 
@@ -268,7 +371,7 @@ def _parse_fiscal_pdf_layout(text):
 
 
 _CORE_FIELDS = ('number', 'issuer_name', 'issuer_document', 'total_value')
-_INVOICE_FIELDS = (*_CORE_FIELDS, 'series', 'access_key', 'trade_name')
+_INVOICE_FIELDS = (*_CORE_FIELDS, 'series', 'access_key', 'trade_name', 'issue_date')
 
 
 def _fill_missing(result, alternative):
@@ -308,7 +411,15 @@ def _read_pdf(upload):
     result['warnings'].insert(0, 'Dados extraídos do PDF; confira antes de salvar.')
 
     # PDFs may have a text layer with headers, but not all actual field values.
-    required = ('number', 'issuer_name', 'issuer_document', 'total_value')
+    required = ('number', 'issuer_name', 'issuer_document', 'total_value', 'issue_date')
+    _enrich_metadata(text, result)
+    if not result.get('number') or not result.get('issue_date'):
+        # Plain mode follows the PDF reading order instead of physical columns.
+        try:
+            plain = '\n'.join(page.extract_text() or '' for page in document.pages)
+            _enrich_metadata(plain, result)
+        except Exception:
+            pass
     if all(result.get(field) for field in required):
         return result
 
@@ -328,7 +439,7 @@ def _read_pdf(upload):
             if image.width * image.height > 25_000_000:
                 raise ValueError('Página de PDF muito grande para leitura.')
             image = ImageEnhance.Contrast(ImageOps.grayscale(image)).enhance(1.5)
-            ocr_text.append(pytesseract.image_to_string(image, lang='por+eng', config='--psm 3'))
+            ocr_text.append(_budgeted_ocr(image, lang='por+eng', config='--psm 3'))
             page.close()
             candidate = _parse_ocr_text('\n'.join(ocr_text))
             if all(result.get(field) or candidate.get(field) for field in required):
@@ -418,7 +529,7 @@ _original_read_image = _read_image
 def _read_image(upload):
     """Segunda estratégia de OCR para fotografias com texto pequeno."""
     first = _original_read_image(upload)
-    if all(first.get(key) for key in _CORE_FIELDS) and (first.get('series') or not re.search(r'\bDANFE\b', first.get('raw_text', ''), re.I)):
+    if all(first.get(key) for key in (*_CORE_FIELDS, 'issue_date')) and (first.get('series') or not re.search(r'\bDANFE\b', first.get('raw_text', ''), re.I)):
         return first
     from PIL import Image, ImageOps
     import pytesseract
@@ -431,9 +542,9 @@ def _read_image(upload):
     scale = min(2.0, max(1.0, 2200 / max(grayscale.size)))
     if scale > 1:
         grayscale = grayscale.resize((max(1, round(grayscale.width * scale)), max(1, round(grayscale.height * scale))))
-    text = pytesseract.image_to_string(grayscale, lang='por+eng', config='--psm 6')
+    text = _budgeted_ocr(grayscale, lang='por+eng', config='--psm 6')
     second = _parse_ocr_text(text)
-    for key in ('number', 'series', 'issuer_name', 'issuer_document', 'total_value', 'access_key'):
+    for key in ('number', 'series', 'issuer_name', 'issuer_document', 'total_value', 'access_key', 'issue_date'):
         if not first.get(key) and second.get(key):
             first[key] = second[key]
     first['raw_text'] = (first.get('raw_text', '') + '\n--- OCR alternativo ---\n' + text)[:12000]
@@ -516,7 +627,7 @@ def _read_image(upload):
     # Identificação do tipo por cabeçalho, tolerante a DANFSe / NFSe.
     head = gray.crop((0, 0, img.width, int(img.height * .27)))
     head.thumbnail((2400, 2400))
-    header_text = pytesseract.image_to_string(head, lang='por+eng', config='--psm 6')
+    header_text = _budgeted_ocr(head, lang='por+eng', config='--psm 6')
     if re.search(r'NFS\s*[-]?[eE]|DANFS', header_text, re.I):
         # Três áreas: cabeçalho/número, emitente e total de serviços.
         parts = [
@@ -528,10 +639,10 @@ def _read_image(upload):
         for region in parts[1:]:
             target_width = min(2400, region.width * 2)
             region = region.resize((target_width, max(1, round(region.height * target_width / region.width))))
-            texts.append(pytesseract.image_to_string(region, lang='por+eng', config='--psm 6'))
+            texts.append(_budgeted_ocr(region, lang='por+eng', config='--psm 6'))
         # Região inferior com valor líquido frequentemente é perdida no OCR da página inteira.
         value_crop = gray.crop((int(img.width * .58), int(img.height * .61), img.width, int(img.height * .78)))
-        value_text = pytesseract.image_to_string(value_crop.resize((value_crop.width * 3, value_crop.height * 3)), lang='por+eng', config='--psm 6')
+        value_text = _budgeted_ocr(value_crop.resize((value_crop.width * 3, value_crop.height * 3)), lang='por+eng', config='--psm 6')
         combined = '\n'.join(texts + [value_text])
         result = _parse_nfse_nacional(combined)
         if result is not None:
@@ -659,7 +770,7 @@ def _read_pdf(upload):
         # Cabeçalho da NFS-e municipal: número / série na parte superior.
         region = image.crop((int(image.width*.1), int(image.height*.1),
                              int(image.width*.65), int(image.height*.22)))
-        head = pytesseract.image_to_string(ImageOps.grayscale(region), lang='por+eng', config='--psm 11')
+        head = _budgeted_ocr(ImageOps.grayscale(region), lang='por+eng', config='--psm 11')
         m = re.search(r'(?<!\d)(\d{2,8})\s*/\s*([A-Z0-9]{1,3})(?!\w)', head, re.I)
         if m and not re.fullmatch(r'(?:19|20)\d{2}', m.group(1)):
             result['number'], result['series'] = m.group(1), m.group(2).upper()
@@ -895,7 +1006,7 @@ def _read_image(upload):
         if region.width < 2200:
             scale = 2200 / region.width
             region = region.resize((2200, max(1, round(region.height * scale))))
-        header = pytesseract.image_to_string(region, lang='por+eng', config='--psm 6')
+        header = _budgeted_ocr(region, lang='por+eng', config='--psm 6')
         candidate = _service_fiscal_enrichment(header, {'number':'','series':'','issuer_name':'', 'issuer_document':'','total_value':None,'warnings':[]})
         if candidate.get('number'):
             result['number'] = candidate['number']
@@ -938,7 +1049,7 @@ def _read_image(upload):
             factor = max(2, min(5, round(2700 / max(1, gray.width))))
             gray = gray.resize((gray.width*factor, gray.height*factor))
             for psm in (4, 6):
-                extracted = pytesseract.image_to_string(gray, lang='por+eng', config=f'--psm {psm}')
+                extracted = _budgeted_ocr(gray, lang='por+eng', config=f'--psm {psm}')
                 # Apenas o número que vem depois do rótulo da NFS-e.
                 match = re.search(r'(?im)N[úu]mero\s+da\s+NFS\s*[-–.]?\s*e\s*[:#]?\s*\n?\s*(\d{1,12})\b', extracted)
                 if match:
@@ -1083,14 +1194,334 @@ def _flex_service_fields(text, result):
 
 
 def _parse_ocr_text(text):
-    return _flex_service_fields(text, _PRE_FLEX_PARSE(text))
+    return _enrich_metadata(text, _flex_service_fields(text, _PRE_FLEX_PARSE(text)))
 
 
 def _read_image(upload):
     result = _PRE_FLEX_IMAGE(upload)
-    return _flex_service_fields(result.get('raw_text', ''), result)
+    return _enrich_metadata(result.get('raw_text', ''), _flex_service_fields(result.get('raw_text', ''), result))
 
 
 def _read_pdf(upload):
     result = _PRE_FLEX_PDF(upload)
-    return _flex_service_fields(result.get('raw_text', ''), result)
+    return _enrich_metadata(result.get('raw_text', ''), _flex_service_fields(result.get('raw_text', ''), result))
+
+
+# Uma passagem opcional focada no cabeçalho serve tanto para fotos como PDFs.
+def _recover_header_metadata(image, result):
+    from PIL import ImageOps
+    import pytesseract
+    if result.get('number') and result.get('issue_date'):
+        return result
+    if image.width * image.height > 25_000_000:
+        return result
+    gray = ImageOps.autocontrast(ImageOps.grayscale(image.crop((0, 0, image.width, max(1, int(image.height * .45))))))
+    if gray.width < 2000:
+        scale = min(3, 2000 / gray.width)
+        gray = gray.resize((round(gray.width * scale), max(1, round(gray.height * scale))))
+    gray.thumbnail((3200, 3200))
+    candidates = []
+    for psm in (6, 11):
+        try:
+            text = _budgeted_ocr(gray, lang='por+eng', config=f'--psm {psm}', timeout=15)
+        except (OSError, RuntimeError):
+            continue
+        candidates.append(_fiscal_metadata(text))
+    for key in ('number', 'issue_date'):
+        values = {c[key] for c in candidates if c.get(key)}
+        if not result.get(key) and len(values) == 1:
+            result[key] = values.pop()
+    return result
+
+
+_METADATA_IMAGE = _read_image
+_METADATA_PDF = _read_pdf
+
+
+def _read_image(upload):
+    result = _METADATA_IMAGE(upload)
+    if result.get('number') and result.get('issue_date'):
+        return result
+    try:
+        from PIL import Image, ImageOps
+        upload.seek(0)
+        with Image.open(upload) as original:
+            if original.width * original.height <= 25_000_000:
+                _recover_header_metadata(ImageOps.exif_transpose(original), result)
+    except Exception:
+        # A tentativa complementar é opcional; preserve os campos já recuperados.
+        pass
+    return result
+
+
+def _read_pdf(upload):
+    result = _METADATA_PDF(upload)
+    if result.get('number') and result.get('issue_date'):
+        return result
+    try:
+        import pypdfium2 as pdfium
+        upload.seek(0)
+        document = pdfium.PdfDocument(upload.read())
+        try:
+            page = document[0]
+            try:
+                width, height = page.get_size()
+                scale = min(3, 3200 / max(width, height))
+                bitmap = page.render(scale=scale)
+                try:
+                    _recover_header_metadata(bitmap.to_pil().convert('RGB'), result)
+                finally:
+                    bitmap.close()
+            finally:
+                page.close()
+        finally:
+            document.close()
+    except Exception:
+        # A tentativa complementar é opcional; preserve os campos já recuperados.
+        pass
+    return result
+
+# DANFSe: OCR pode colapsar as colunas em uma única linha.
+def _national_table_fields(text):
+    normalized = _metadata_text(text)
+    if not re.search(r'DANFSE|DOCUMENTO AUXILIAR DA NFS', normalized):
+        return {}
+    label = (r'NUMERO\s+DA\s+NFS\s*[-.]?\s*[ES]\b\s+'
+             r'COMPETENCIA\s+DA\s+NFS\s*[-.]?\s*[ES]\b\s+'
+             r'DATA\s+E\s+HORA\s+DA\s+EMISSAO\s+DA\s+NFS\s*[-.]?\s*[ES]\b')
+    lines = normalized.splitlines()
+    pairs = set()
+    for i, line in enumerate(lines):
+        if not re.search(label, line):
+            continue
+        row = next((v.strip() for v in lines[i+1:i+3] if v.strip()), '')
+        m = re.match(r'^(\d{1,12})\s+(' + _DATE_TOKEN + r')\s+(' + _DATE_TOKEN + r')\s+\d{1,2}:\d{2}(?::\d{2})?\b', row)
+        if m and _valid_issue_date(m[2]) and _valid_issue_date(m[3]):
+            pairs.add((m[1], _valid_issue_date(m[3])))
+    if len(pairs) != 1:
+        return {}
+    number, issued = pairs.pop()
+    return {'number': number, 'issue_date': issued, 'series': ''}
+
+
+def _national_table_enrichment(text, result):
+    fields = _national_table_fields(text)
+    if not fields:
+        return result
+    result.update(fields)
+    name = result.get('issuer_name', '')
+    m = re.fullmatch(r'(.+?\b(?:LTDA\.?|EIRELI|S/A|S\.A\.))\s+[^\d\n]{2,50}/\s*[A-Z]{2}\s+[\d.]+\s*/\s*[\d.-]+', name, re.I)
+    if m:
+        result['issuer_name'] = m[1].strip()
+    return result
+
+
+_PARSE_BEFORE_TABLE = _parse_ocr_text
+
+def _parse_ocr_text(text):
+    return _national_table_enrichment(text, _PARSE_BEFORE_TABLE(text))
+
+# Reconhece valores inteiros por extenso até 999; não tenta adivinhar
+# palavras danificadas pelo OCR, nem descartar centavos existentes.
+def _rental_written_amount(text):
+    units = dict(zip('UM DOIS TRES QUATRO CINCO SEIS SETE OITO NOVE'.split(), range(1, 10)))
+    tens = dict(zip('VINTE TRINTA QUARENTA CINQUENTA SESSENTA SETENTA OITENTA NOVENTA'.split(), range(20, 100, 10)))
+    hundreds = dict(zip('CENTO DUZENTOS TREZENTOS QUATROCENTOS QUINHENTOS SEISCENTOS SETECENTOS OITOCENTOS NOVECENTOS'.split(), range(100, 1000, 100)))
+    small = dict(zip('DEZ ONZE DOZE TREZE QUATORZE QUINZE DEZESSEIS DEZESSETE DEZOITO DEZENOVE'.split(), range(10, 20)))
+    values = set()
+    normalized = re.sub(r'EXT[ \t]*\n[ \t]*ENSO', 'EXTENSO', _metadata_text(text))
+    for m in re.finditer(r'VALOR\s+POR\s+EXTENSO\s*[(|]\s*([A-Z ]+?)\s+REAIS\s*\)', normalized):
+        parts = m[1].split(' E ')
+        if m[1] == 'CEM':
+            values.add(100)
+            continue
+        if not all(p in units or p in tens or p in hundreds or p in small for p in parts):
+            continue
+        nums = [dict(units, **tens, **hundreds, **small)[p] for p in parts]
+        groups = [2 if n >= 100 else 1 if n >= 10 else 0 for n in nums]
+        if groups != sorted(set(groups), reverse=True) or (len(nums) > 1 and any(10 <= n < 20 for n in nums[:-1])):
+            continue
+        if parts[-1] == 'CENTO':
+            continue
+        values.add(sum(nums))
+    return f'{values.pop()}.00' if len(values) == 1 else None
+
+
+def _rental_receipt_numbers(text):
+    """Only labeled numbers in a rental receipt, never OC or contract numbers."""
+    normalized = _metadata_text(text)
+    if not re.search(r'LOCACAO|BENS\s+MOVEIS', normalized):
+        return set()
+    return {m.lstrip('0') for m in re.findall(
+        r'(?m)^[ \t]*(?:NOME[ \t]+)?N[º°][ \t]*[:#]?[ \t]*(\d{3,12})[ \t]*$', normalized) if int(m) > 0}
+
+
+def _rental_heading_numbers(text):
+    normalized = _metadata_text(text)
+    return {m.lstrip('0') for m in re.findall(
+        r'(?m)^[ \t]*(?:FATURA[ \t]+)?NUMERO[ \t]*[:#]?[ \t]*(\d{3,12})(?=[ \t]+VALOR\b|[ \t]*$)', normalized) if int(m) > 0}
+
+
+def _rental_photo_enrichment(upload, result):
+    """Try explicit rental heading and receipt; never use the recipient as issuer."""
+    from PIL import Image, ImageOps, ImageFilter
+    import pytesseract
+    raw = result.get('raw_text', '')
+    if all(result.get(k) for k in ('number', 'issuer_name', 'issuer_document', 'issue_date')) and result.get('total_value') is not None:
+        return result
+    try:
+        upload.seek(0)
+        with Image.open(upload) as original:
+            if original.width * original.height > 25_000_000:
+                return result
+            image = ImageOps.exif_transpose(original).convert('L')
+            def region(y0, y1, psm=6):
+                crop = ImageOps.autocontrast(image.crop((0, round(image.height*y0), image.width, round(image.height*y1))))
+                factor = max(1, min(4, 3200 / max(crop.size)))
+                crop = crop.resize((round(crop.width*factor), round(crop.height*factor)), Image.Resampling.LANCZOS)
+                crop = crop.filter(ImageFilter.UnsharpMask(2, 150, 1))
+                return _budgeted_ocr(crop, lang='por+eng', config=f'--psm {psm}', timeout=12)
+            heading = region(.15, .45)
+            if not re.search(r'FATURA\s+DE\s+LOCA[CÇ][ÃA]O', heading, re.I):
+                return result
+            receipt = region(.78, .93)
+            receipt_numbers = _rental_receipt_numbers(receipt)
+            heading_numbers = _rental_heading_numbers(heading)
+            # Sparse segmentation can recover a receipt label split by JPEG compression.
+            if not receipt_numbers:
+                try:
+                    receipt_numbers = _rental_receipt_numbers(region(.78, .93, psm=11))
+                except (OSError, RuntimeError):
+                    pass
+    except Exception:
+        return result
+    # A receipt is used only if the heading has established a rental invoice.
+    # Ignore generic unlabelled numbers, which can belong to the OC.
+    numbers = receipt_numbers | heading_numbers
+    result['number'] = next(iter(numbers)) if len(numbers) == 1 else ''
+    result['series'] = ''
+    result['description'] = 'Fatura de locação de bens móveis'
+    # The previous generic parser may have taken a name from the receipt or
+    # recipient. Require an independently extracted name in the heading.
+    heading_fields = _parse_fatura_locacao(heading) or {}
+    name = heading_fields.get('issuer_name', '')
+    result['issuer_name'] = name if re.search(r'\b(?:LTDA\.?|EIRELI|S/A|S\.A\.)\b', name, re.I) else ''
+    # Only CNPJ from the issuer area, before the recipient heading.
+    issuer_section = re.split(r'DESTINAT[ÁA]RIO', heading, maxsplit=1, flags=re.I)
+    result['issuer_document'] = heading_fields.get('issuer_document', '') if len(issuer_section) == 2 else ''
+    result['trade_name'] = ''
+    amount = _rental_written_amount(raw + '\n' + receipt)
+    if amount is not None and not re.search(r'POR\s+EXTENSO[^\n]*CENTAVOS', raw, re.I):
+        result['total_value'] = amount if result.get('total_value') in (None, '', amount) else None
+    result['issue_date'] = _fiscal_metadata(heading).get('issue_date')
+    # Retain targeted heading evidence for the later AI cross-check; never
+    # replace the original OCR or use the receipt date as issuance evidence.
+    result['raw_text'] = (heading + '\n--- OCR cabeçalho da fatura ---\n' + raw)[:12000]
+    result['warnings'] = ['Fatura de locação: documento comercial; confira os dados antes de salvar.']
+    if len(numbers) > 1:
+        result['warnings'].append('Números conflitantes na fatura; confira o documento.')
+    for field, label in [('number','número'), ('issuer_name','locador'), ('issuer_document','CPF/CNPJ do locador'), ('issue_date','data de emissão'), ('total_value','valor total')]:
+        if result.get(field) in (None, ''):
+            result['warnings'].append(f'Não foi possível identificar {label}; preencha manualmente.')
+    return result
+
+
+_READ_BEFORE_CODES = read_invoice
+
+
+def read_invoice(upload):
+    name = upload.name.lower()
+    if name.endswith('.xml') or not name.endswith(('.pdf', '.png', '.jpg', '.jpeg', '.webp')):
+        return _READ_BEFORE_CODES(upload)
+    from memorando_remessas.services.nota_fiscal_codigo import decode_upload, keys_from_text, enrich_from_key
+    keys = decode_upload(upload)
+    try:
+        result = _READ_BEFORE_CODES(upload)
+    except RuntimeError:
+        if len(keys) != 1:
+            raise
+        result = {'source': 'OCR', 'number': '', 'series': '', 'issuer_name': '',
+                  'trade_name': '', 'issuer_document': '', 'issue_date': None,
+                  'total_value': None, 'access_key': '', 'description': '', 'raw_text': '',
+                  'warnings': ['OCR indisponível; apenas os campos da chave fiscal foram recuperados.']}
+    raw = result.get('raw_text', '')
+    _national_table_enrichment(raw, result)
+    # QR and printed access keys are independently checked; disagreement is not
+    # silently resolved by trusting the first of multiple documents.
+    keys.update(keys_from_text(raw))
+    photo = None
+    if not name.endswith('.pdf'):
+        from memorando_remessas.services.nota_fiscal_foto import (
+            photo_context, recover_printed_keys, supplement_danfe, confirm_rental_number,
+        )
+        # Tentar a região da chave mesmo quando o OCR integral não a reconhece.
+        fiscal_hint = re.search(r'CHAVE\s+DE\s+A[CG]ESSO|\bDANFE\b|NOTA\s+FISCAL\s+ELETR', _metadata_text(raw))
+        if not keys and fiscal_hint:
+            photo = photo_context(upload)
+            if photo:
+                keys.update(recover_printed_keys(photo, raw))
+    if keys:
+        from memorando_remessas.services.nota_fiscal_codigo import fiscal_key_fields
+        fields = fiscal_key_fields(next(iter(keys))) if len(keys) == 1 else None
+        if fields and not name.endswith('.pdf') and len(fields['access_key']) == 44 and result.get('issuer_document') and re.sub(r'\D', '', result['issuer_document']) != fields['issuer_document']:
+            # O OCR pode ter lido o tomador em vez do emitente.
+            result['issuer_name'] = ''
+            result['trade_name'] = ''
+        enrich_from_key(result, keys)
+        if fields and not name.endswith('.pdf') and len(fields['access_key']) == 44:
+            photo = photo or photo_context(upload)
+            if photo:
+                supplement_danfe(photo, result, fields)
+    elif not name.endswith('.pdf'):
+        _rental_photo_enrichment(upload, result)
+        if 'locação' in result.get('description', '').lower():
+            photo = photo or photo_context(upload)
+            if photo:
+                confirm_rental_number(photo, result)
+    # Avisos não devem indicar falta de um campo que o complemento recuperou.
+    labels = {'number': 'número', 'issuer_name': 'razão social', 'issuer_document': 'cnpj', 'total_value': 'valor total'}
+    result['warnings'] = [w for w in result.get('warnings', []) if not ('não foi possível' in w.lower() and any(result.get(k) and label in w.lower() for k, label in labels.items()))]
+    if result.get('issue_date'):
+        result['warnings'] = [w for w in result.get('warnings', []) if not ('não foi possível' in w.lower() and 'data de emissão' in w.lower())]
+    elif not any('data de emissão' in w.lower() for w in result.get('warnings', [])):
+        result.setdefault('warnings', []).append('Não foi possível identificar a data de emissão; confira manualmente.')
+    return result
+
+
+# Piloto local: complemento opcional, após todas as validações convencionais.
+_READ_BEFORE_OLLAMA = read_invoice
+
+
+def read_invoice(upload, *, enrich=None, cache_scope=None):
+    import time
+    from memorando_remessas.services import nota_fiscal_runtime as rt
+    from memorando_remessas.services.nota_fiscal_ollama import complement_invoice
+    from memorando_remessas.services.nota_fiscal_fornecedor import clean_warnings
+    start = time.monotonic()
+    key = rt.cache_key(upload, cache_scope)
+    conventional_key = ('ocr', key) if key is not None else None
+    result = rt.cache_get(conventional_key)
+    hit = result is not None
+    calls = 0
+    if result is None:
+        with rt.ocr_budget() as budget:
+            result = _READ_BEFORE_OLLAMA(upload)
+        calls = budget['calls'] if budget else 0
+        if budget and budget['limited']:
+            result.setdefault('warnings', []).append('OCR: limite de leitura atingido; confira campos não recuperados.')
+        # Cache partial extraction only when it has usable data. Keep its warnings.
+        if any(result.get(k) not in (None, '') for k in ('number','issuer_name','issuer_document','total_value','access_key','issue_date')):
+            rt.cache_put(conventional_key, result)
+    t1 = time.monotonic()
+    if enrich and result.get('source') == 'OCR': enrich(result)
+    identity_before_ai = (result.get('issuer_document'), result.get('issuer_name'))
+    t2 = time.monotonic()
+    ai_key = ('ai', key) if key is not None else None
+    result = complement_invoice(upload, result, cache_key=ai_key)
+    t3 = time.monotonic()
+    if enrich and result.get('source') == 'OCR' and identity_before_ai != (result.get('issuer_document'), result.get('issuer_name')):
+        enrich(result)
+    clean_warnings(result)
+    end = time.monotonic()
+    rt.LOG.info('NF leitura: cache_ocr=%s passes=%d convencional_ms=%d cadastro_antes_ms=%d ia_ms=%d cadastro_depois_ms=%d total_ms=%d', hit,calls,round((t1-start)*1000),round((t2-t1)*1000),round((t3-t2)*1000),round((end-t3)*1000),round((end-start)*1000))
+    return result

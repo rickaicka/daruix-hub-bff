@@ -167,7 +167,10 @@ def _draw_header(pdf: canvas.Canvas, shipment_memo: ShipmentMemo, page_width: fl
     pdf.setFont(pdf._mr_fonts["heading_bold"], 10.5)
     pdf.drawString(text_x, top - 2 * mm, COMPANY_NAME)
     pdf.setFont(pdf._mr_fonts["heading_bold"], 8.8)
-    pdf.drawString(text_x, top - 9 * mm, "MEMORANDO DE REMESSA")
+    reference = f"MEMORANDO DE REMESSA {shipment_memo.code or ''}".strip()
+    if shipment_memo.revision:
+        reference += f" - REV. {shipment_memo.revision:02d}"
+    pdf.drawString(text_x, top - 9 * mm, reference)
     pdf.setFont(pdf._mr_fonts["body"], 8.6)
     pdf.drawString(text_x, top - 16 * mm, _format_date_extenso(shipment_memo.shipping_date))
 
@@ -206,7 +209,7 @@ def _draw_species_finality(pdf: canvas.Canvas, start_y: float, usable_width: flo
     return y - row_h - 4 * mm
 
 
-TABLE_HEADERS = ["Doc. N°", "Descrição", "Rev."]
+TABLE_HEADERS = ["Doc. N°", "Descrição", "Série"]
 TABLE_MARGIN = 18 * mm
 TABLE_ROW_H = 5.8 * mm
 TABLE_HEADER_H = 6.5 * mm
