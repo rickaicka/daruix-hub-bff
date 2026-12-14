@@ -1438,6 +1438,35 @@ def _rental_photo_enrichment(upload, result):
     return result
 
 
+def _rental_generic_name(name):
+    """Reject isolated generic business suffixes, not short distinctive names."""
+    normalized = _metadata_text(name or '').strip(' .')
+    return bool(re.fullmatch(
+        r'(?:EQUIPAMENTOS|MAQUINAS|MAQUINAS E EQUIPAMENTOS|LOCACAO|'
+        r'COMERCIO|INDUSTRIA|SERVICOS|TRANSPORTES)(?:\s+DE\s+EQUIPAMENTOS)?'
+        r'\s+(?:LTDA|EIRELI|S/A|S\.A\.?)', normalized))
+
+
+def _rental_targeted_receipt(photo, first, second):
+    """Two segmentations of a labelled receipt may support a suggestion.
+
+    Unlike a match between body and receipt, this is not independent document
+    evidence. Reject all disagreement, even a suffix; flag the weaker source.
+    """
+    if len(first) > 1 or len(second) > 1 or (first and second and first != second):
+        return '', '', ''
+    if len(first) == len(second) == 1 and first == second:
+        return next(iter(first)), '', ''
+    a = photo.region((.76, .83, .98, .93), scale=4, psm=6, sharpen=True)
+    b = photo.region((.76, .83, .98, .93), scale=4, psm=11, sharpen=True)
+    x, y = _rental_receipt_numbers(a), _rental_receipt_numbers(b)
+    combined = first | second | x | y
+    evidence = a + '\n--- OCR canhoto alternativo ---\n' + b
+    if len(combined) == 1 and len(x) == len(y) == 1 and x == y:
+        return next(iter(x)), evidence, ('corpo' if first else 'canhoto')
+    return '', evidence, ''
+
+
 def _focused_photo_read(upload, decoded_keys):
     """Fast path for recognizable photos, never for XML or multi-page PDF.
 
@@ -1498,7 +1527,9 @@ def _focused_photo_read(upload, decoded_keys):
         result = _parse_fatura_locacao(head)
         if result is None:
             return None
-        result['number'] = next(iter(first)) if len(first) == len(second) == 1 and first == second else ''
+        result['number'], receipt_evidence, receipt_source = _rental_targeted_receipt(photo, first, second)
+        if receipt_evidence:
+            raw += '\n--- OCR canhoto localizado ---\n' + receipt_evidence
         # The issuer must be in the header, with a readable recipient boundary.
         issuer_head = re.split(r'DESTINAT[ÁA]RIO', head, maxsplit=1, flags=re.I)
         if len(issuer_head) != 2:
@@ -1511,9 +1542,15 @@ def _focused_photo_read(upload, decoded_keys):
         if not documento_valido(result.get('issuer_document', '')):
             result['issuer_document'] = ''
         name = result.get('issuer_name', '')
-        if not re.search(r'\b(?:LTDA|EIRELI|S/A|S\.A\.)\b', name, re.I):
+        if _rental_generic_name(name) or not re.search(r'\b(?:LTDA|EIRELI|S/A|S\.A\.)\b', name, re.I):
             result['issuer_name'] = ''
         result['issue_date'] = _fiscal_metadata(head)['issue_date']
+        if not result['issue_date']:
+            date_crop = photo.region((.50, .18, .98, .31), scale=4, psm=6, sharpen=True)
+            raw += '\n--- OCR emissao localizada ---\n' + date_crop
+            # Only explicit issue date, no due date or unlabelled date.
+            # Do not override conflicting dates in the first reading.
+            result['issue_date'] = _fiscal_metadata(head + '\n' + date_crop)['issue_date']
         # Accept the printed total only when explicit; written amount is an
         # independent check, not a value inferred from item prices.
         amount = _rental_written_amount(footer)
@@ -1527,6 +1564,10 @@ def _focused_photo_read(upload, decoded_keys):
         result['warnings'] = ['Fatura de locação: leitura por regiões; confira os dados antes de salvar.']
         if not result['number']:
             result['warnings'].append('Número da fatura não confirmado em duas regiões; confira e digite manualmente.')
+        elif receipt_source == 'canhoto':
+            result['warnings'].append('Número da fatura sugerido por duas leituras do mesmo canhoto; sem confirmação no corpo. Confira o original.')
+        if name and not result['issuer_name']:
+            result['warnings'].append('Razão social do locador incompleta no OCR; confira ou selecione o fornecedor.')
         for field, label in [('issuer_name','locador'), ('issuer_document','CPF/CNPJ do locador'), ('issue_date','data de emissão'), ('total_value','valor total')]:
             if result.get(field) in ('', None):
                 result['warnings'].append('Não foi possível identificar ' + label + '; confira manualmente.')

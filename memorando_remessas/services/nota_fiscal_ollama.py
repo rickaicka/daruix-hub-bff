@@ -238,6 +238,14 @@ def _text_evidence(result, suggestions):
         # For commercial rental invoices, do not use the recipient's document
         # even if it happens to be a valid CNPJ and appears in the OCR.
         sections = re.split(r'DESTINAT[ÁA]RIO|TOMADOR', raw, maxsplit=1, flags=re.I)
+        # A generic fragment of the legal name is not a reliable identity.
+        # No recipient name from the downstream OCR can become a locador.
+        from memorando_remessas.services.nota_fiscal_reader import _rental_generic_name
+        if proposed_name and not result.get('issuer_name'):
+            if (_rental_generic_name(proposed_name) or len(sections) != 2 or
+                normalized_name(proposed_name) not in normalized_name(sections[0])):
+                suggestions.pop('issuer_name', None)
+                suggestions.pop('trade_name', None)
         issuer_doc = _normalize('issuer_document', suggestions.get('issuer_document'))
         if issuer_doc and not result.get('issuer_document'):
             pattern = r'(?<![A-Za-z0-9])' + r'[./\s-]*'.join(map(re.escape, issuer_doc)) + r'(?![A-Za-z0-9])'
