@@ -219,6 +219,18 @@ def _valid_issue_date(value):
 
 def _fiscal_metadata(text):
     dates = {_valid_issue_date(v) for v in _label_values(text, _DATE_LABEL, _DATE_TOKEN)} - {None}
+    # DANFE OCR in flow mode can collapse the two adjacent cells into
+    # CNPJ/CPF DATA DA EMISSAO followed by the document and the date.
+    # The access key alone does not establish the day of issuance.
+    normalized = _metadata_text(text)
+    if re.search(r'\bDANFE\b', normalized):
+        for m in re.finditer(
+            r'(?m)^[ \t|]*CNPJ\s*/\s*CPF[ \t|]+DATA\s+(?:DA\s+|DE\s+)?EMISSAO[ \t|]*\n(?:[ \t]*\n)?'
+            r'[ \t|]*(?:\d{2}\.?\d{3}\.?\d{3}/?\d{4}-?\d{2}|\d{3}\.?\d{3}\.?\d{3}-?\d{2})'
+            r'[ \t|]+(' + _DATE_TOKEN + r')[ \t|]*$', normalized):
+            parsed = _valid_issue_date(m[1])
+            if parsed:
+                dates.add(parsed)
     numbers = _label_values(text, _NUMBER_LABEL, _NUMBER_TOKEN)
     # Número/Série aceita a barra apenas quando seguida de série explícita,
     # nunca quando ela fizer parte de uma data.
@@ -1426,6 +1438,105 @@ def _rental_photo_enrichment(upload, result):
     return result
 
 
+def _focused_photo_read(upload, decoded_keys):
+    """Fast path for recognizable photos, never for XML or multi-page PDF.
+
+    Read only the fiscal header and the amount/receipt region. If layout or
+    identity cannot be established, leave the existing reader as fallback.
+    """
+    from memorando_remessas.services.nota_fiscal_foto import (
+        photo_context, printed_keys, _issuer_names, danfe_amount_evidence,
+    )
+    from memorando_remessas.services.nota_fiscal_codigo import fiscal_key_fields, enrich_from_key, keys_from_text
+    from memorando_remessas.services.documento_emitente import documento_valido
+    import pytesseract
+    if os.getenv('TESSERACT_CMD', '').strip():
+        pytesseract.pytesseract.tesseract_cmd = os.environ['TESSERACT_CMD'].strip()
+    photo = photo_context(upload)
+    if photo is None:
+        return None
+    head = photo.region((0, 0, 1, .47), scale=2.5, psm=6, sharpen=True)
+    normalized = _metadata_text(head)
+    if not re.search(r'\bDANFE\b|FATURA\s+DE\s+LOCACAO', normalized):
+        # Photos may include a desk or keyboard above the paper.
+        head = photo.region((0, .15, 1, .46), scale=3, psm=6, sharpen=True)
+        normalized = _metadata_text(head)
+    keys = set(decoded_keys) | printed_keys(head) | keys_from_text(head)
+    if len(keys) > 1:
+        return None
+    if re.search(r'\bDANFE\b', normalized) and len(keys) == 1:
+        fields = fiscal_key_fields(next(iter(keys)))
+        if not fields or fields['access_key'][20:22] != '55' or len(fields['access_key']) != 44:
+            return None
+        raw = head
+        explicit, _ = danfe_amount_evidence(raw)
+        if not explicit:
+            raw += '\n--- OCR totais ---\n' + photo.region((0, .28, 1, .65), scale=2.5, psm=6, sharpen=True)
+            explicit, _ = danfe_amount_evidence(raw)
+        issue = _fiscal_metadata(head)['issue_date']
+        if len(explicit) != 1 or not issue or not issue.startswith(fields['year_month'] + '-'):
+            return None
+        names = _issuer_names(head, fields['number'])
+        result = {'source':'OCR', 'raw_text':raw, 'description':'', 'number':'', 'series':'',
+                  'issuer_name':next(iter(names)) if len(names)==1 else '', 'trade_name':'',
+                  'issuer_document':'', 'issue_date':issue, 'total_value':next(iter(explicit)),
+                  'access_key':'', 'warnings':['Leitura automática por regiões: confira os dados antes de salvar.']}
+        enrich_from_key(result, keys)
+        return result
+    if not keys and re.search(r'FATURA\s+DE\s+LOCACAO', normalized):
+        footer = photo.region((0, .70, 1, 1), scale=3, psm=6, sharpen=True)
+        if not _rental_written_amount(footer):
+            footer = photo.region((0, .73, 1, .94), scale=3, psm=6, sharpen=True)
+        # Rental invoice number must be corroborated by the body and receipt.
+        first = _rental_heading_numbers(head)
+        second = _rental_receipt_numbers(footer)
+        if not first:
+            mid = photo.region((0, .32, 1, .50), scale=3, psm=6, sharpen=True)
+            first = _rental_heading_numbers(mid)
+            head += '\n' + mid
+        raw = head + '\n--- OCR totais e canhoto ---\n' + footer
+        result = _parse_fatura_locacao(head)
+        if result is None:
+            return None
+        result['number'] = next(iter(first)) if len(first) == len(second) == 1 and first == second else ''
+        # The issuer must be in the header, with a readable recipient boundary.
+        issuer_head = re.split(r'DESTINAT[ÁA]RIO', head, maxsplit=1, flags=re.I)
+        if len(issuer_head) != 2:
+            result['issuer_document'] = ''
+            result['issuer_name'] = ''
+        else:
+            issuer = _parse_fatura_locacao(issuer_head[0]) or {}
+            result['issuer_name'] = issuer.get('issuer_name', '')
+            result['issuer_document'] = issuer.get('issuer_document', '')
+        if not documento_valido(result.get('issuer_document', '')):
+            result['issuer_document'] = ''
+        name = result.get('issuer_name', '')
+        if not re.search(r'\b(?:LTDA|EIRELI|S/A|S\.A\.)\b', name, re.I):
+            result['issuer_name'] = ''
+        result['issue_date'] = _fiscal_metadata(head)['issue_date']
+        # Accept the printed total only when explicit; written amount is an
+        # independent check, not a value inferred from item prices.
+        amount = _rental_written_amount(footer)
+        explicit = set()
+        for match in re.finditer(r'(?im)VALOR\s+TOTAL\s*(?:R\$)?[ \t|:]*\n?[ \t|]*(\d[\d.]*,\d{2})(?!\d)', footer):
+            explicit.add(_money(match[1]))
+        if amount:
+            explicit.add(amount)
+        result['total_value'] = next(iter(explicit)) if len(explicit) == 1 else None
+        result['raw_text'] = raw[:12000]
+        result['warnings'] = ['Fatura de locação: leitura por regiões; confira os dados antes de salvar.']
+        if not result['number']:
+            result['warnings'].append('Número da fatura não confirmado em duas regiões; confira e digite manualmente.')
+        for field, label in [('issuer_name','locador'), ('issuer_document','CPF/CNPJ do locador'), ('issue_date','data de emissão'), ('total_value','valor total')]:
+            if result.get(field) in ('', None):
+                result['warnings'].append('Não foi possível identificar ' + label + '; confira manualmente.')
+        # A reliable labelled/written total is useful even with illegible
+        # identity. Leave remaining fields to registry/text inference/review.
+        if result['total_value'] is not None or (result['number'] and result['issuer_name']):
+            return result
+    return None
+
+
 _READ_BEFORE_CODES = read_invoice
 
 
@@ -1435,6 +1546,17 @@ def read_invoice(upload):
         return _READ_BEFORE_CODES(upload)
     from memorando_remessas.services.nota_fiscal_codigo import decode_upload, keys_from_text, enrich_from_key
     keys = decode_upload(upload)
+    from memorando_remessas.services.nota_fiscal_runtime import fast_enabled, LOG
+    if fast_enabled() and not name.endswith('.pdf'):
+        try:
+            focused = _focused_photo_read(upload, keys)
+            if focused is not None:
+                LOG.info('NF leitura: OCR direcionado por regiões')
+                return focused
+        except (OSError, ValueError, RuntimeError, ImportError):
+            pass
+        finally:
+            upload.seek(0)
     try:
         result = _READ_BEFORE_CODES(upload)
     except RuntimeError:
