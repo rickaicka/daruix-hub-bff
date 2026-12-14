@@ -275,6 +275,23 @@ class ShipmentMemoViewSet(ModelViewSet):
         upload = request.FILES.get('file')
         if upload is None or upload.size > 10 * 1024 * 1024:
             return Response({'detail':'Arquivo obrigatório, máximo 10 MB.'}, status=400)
+        if request.data.get('mode') == 'advanced':
+            from memorando_remessas.services.nota_fiscal_avancada import AdvancedBusy, parse_current, read_advanced
+            try:
+                if request.data.get('memo_id'):
+                    try:
+                        memo = ShipmentMemo.objects.get(pk=int(request.data['memo_id']))
+                    except (ValueError, ShipmentMemo.DoesNotExist):
+                        return Response({'detail': 'Memorando inválido.'}, status=400)
+                    self.check_object_permissions(request, memo)
+                current = parse_current(request.data.get('current', ''))
+                return Response(read_advanced(upload, current, enrich=self._completar_emitente))
+            except ValueError as exc:
+                return Response({'detail': str(exc)}, status=400)
+            except AdvancedBusy as exc:
+                return Response({'detail': str(exc)}, status=429)
+            except RuntimeError as exc:
+                return Response({'detail': str(exc)}, status=503)
         try:
             data = read_invoice(upload, enrich=self._completar_emitente, cache_scope=request.user.pk)
             if not documento_valido(data.get('issuer_document')):
