@@ -515,6 +515,7 @@ class BudgetSheetApiTests(TestCase):
             code="PC25034",
             party=self.party,
             entry_date=date(2026, 9, 1),
+            work_name="Obra Teste Rascunho",
         )
         BudgetSheet.objects.create(proposal=draft_only)
         BudgetSheet.objects.create(proposal=self.proposal)

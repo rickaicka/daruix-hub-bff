@@ -1,3 +1,4 @@
+from decimal import Decimal
 from unittest.mock import Mock
 
 from django.test import TestCase
@@ -214,8 +215,8 @@ class LegacyCatalogImporterTests(TestCase):
         self.assertEqual(item.supply, supply)
         self.assertEqual(item.legacy_id, 1)
         self.assertEqual(str(item.coefficient), "1.000000")
-        self.assertEqual(str(item.labor_unit_price), "24.1000")
-        self.assertEqual(str(item.material_unit_price), "0.0000")
+        self.assertEqual(item.labor_unit_price, Decimal("24.1000"))
+        self.assertEqual(item.material_unit_price, Decimal("0.0000"))
 
     def test_preserves_unmatched_composition_item_as_free_text(self):
         composition = ServiceComposition.objects.create(
@@ -254,8 +255,8 @@ class LegacyCatalogImporterTests(TestCase):
         self.assertEqual(item.item_type, "FREE_TEXT")
         self.assertIsNone(item.supply)
         self.assertIsNone(item.subcomposition)
-        self.assertEqual(str(item.material_unit_price), "4.0000")
-        self.assertEqual(str(item.labor_unit_price), "6.0000")
+        self.assertEqual(item.material_unit_price, Decimal("4.0000"))
+        self.assertEqual(item.labor_unit_price, Decimal("6.0000"))
 
     def test_imports_stage_catalog_idempotently(self):
         row = {
