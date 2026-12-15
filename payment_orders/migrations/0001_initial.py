@@ -1,0 +1,135 @@
+from django.conf import settings
+from django.db import migrations, models
+
+
+class Migration(migrations.Migration):
+    initial = True
+    dependencies = [
+        migrations.swappable_dependency(settings.AUTH_USER_MODEL),
+        ('quotation_maps', '0025_initial_revision_zero'),
+    ]
+    operations = [
+        migrations.CreateModel(
+            name='Beneficiary',
+            fields=[
+                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
+                ('legacy_id', models.PositiveBigIntegerField(null=True, blank=True, unique=True)),
+                ('name', models.CharField(max_length=255)),
+                ('is_active', models.BooleanField(default=True)),
+                ('document', models.CharField(max_length=40, blank=True)),
+                ('suppliers', models.ManyToManyField('quotation_maps.Supplier', blank=True, related_name='payment_beneficiaries')),
+            ],
+            options={'ordering': ('name', 'id')},
+        ),
+        migrations.CreateModel(
+            name='Bank',
+            fields=[
+                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
+                ('legacy_id', models.PositiveBigIntegerField(null=True, blank=True, unique=True)),
+                ('name', models.CharField(max_length=255)),
+                ('is_active', models.BooleanField(default=True)),
+                ('code', models.CharField(max_length=20, blank=True)),
+            ],
+            options={'ordering': ('name', 'id')},
+        ),
+        migrations.CreateModel(
+            name='BankAccount',
+            fields=[
+                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
+                ('legacy_id', models.PositiveBigIntegerField(null=True, blank=True, unique=True)),
+                ('name', models.CharField(max_length=255)),
+                ('is_active', models.BooleanField(default=True)),
+                ('beneficiary', models.ForeignKey('payment_orders.beneficiary', on_delete=models.PROTECT, related_name='bank_accounts')),
+                ('bank', models.ForeignKey('payment_orders.bank', on_delete=models.PROTECT, null=True, blank=True)),
+                ('bank_label', models.CharField(max_length=255, blank=True)),
+                ('branch', models.CharField(max_length=40, blank=True)),
+                ('account_number', models.CharField(max_length=60, blank=True)),
+                ('account_digit', models.CharField(max_length=20, blank=True)),
+                ('account_type', models.CharField(max_length=40, blank=True)),
+                ('operation', models.CharField(max_length=40, blank=True)),
+                ('pix_type', models.CharField(max_length=40, blank=True)),
+                ('pix_key', models.CharField(max_length=255, blank=True)),
+            ],
+            options={'ordering': ('name', 'id')},
+        ),
+        migrations.CreateModel(
+            name='Payer',
+            fields=[
+                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
+                ('legacy_id', models.PositiveBigIntegerField(null=True, blank=True, unique=True)),
+                ('name', models.CharField(max_length=255)),
+                ('is_active', models.BooleanField(default=True)),
+            ],
+            options={'ordering': ('name', 'id')},
+        ),
+        migrations.CreateModel(
+            name='CostCenter',
+            fields=[
+                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
+                ('legacy_id', models.PositiveBigIntegerField(null=True, blank=True)),
+                ('name', models.CharField(max_length=255)),
+                ('is_active', models.BooleanField(default=True)),
+                ('category', models.CharField(max_length=20, choices=[('ADMINISTRATIVE', 'Administrativo'), ('WORK', 'Obra')])),
+                ('code', models.CharField(max_length=50, blank=True)),
+            ],
+            options={'ordering': ('name', 'id')},
+        ),
+        migrations.CreateModel(
+            name='CostCenterItem',
+            fields=[
+                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
+                ('legacy_id', models.PositiveBigIntegerField(null=True, blank=True, unique=True)),
+                ('name', models.CharField(max_length=255)),
+                ('is_active', models.BooleanField(default=True)),
+                ('cost_center', models.ForeignKey('payment_orders.costcenter', on_delete=models.PROTECT, related_name='items')),
+            ],
+            options={'ordering': ('name', 'id')},
+        ),
+        migrations.CreateModel(
+            name='PaymentOrder',
+            fields=[
+                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
+                ('pc', models.CharField(max_length=20, db_index=True)),
+                ('kind', models.CharField(max_length=10, choices=[('COMUM', 'Comum'), ('RH', 'RH')], db_index=True)),
+                ('status', models.CharField(max_length=10, choices=[('PENDING', 'Aguardando aprovação'), ('APPROVED', 'Aprovada'), ('REJECTED', 'Reprovada')], default='PENDING', db_index=True)),
+                ('payer', models.ForeignKey('payment_orders.payer', on_delete=models.PROTECT)),
+                ('cost_center', models.ForeignKey('payment_orders.costcenter', on_delete=models.PROTECT, null=True, blank=True)),
+                ('cost_center_item', models.ForeignKey('payment_orders.costcenteritem', on_delete=models.PROTECT, null=True, blank=True)),
+                ('beneficiary', models.ForeignKey('payment_orders.beneficiary', on_delete=models.PROTECT, null=True, blank=True)),
+                ('supplier', models.ForeignKey('quotation_maps.Supplier', on_delete=models.SET_NULL, null=True, blank=True)),
+                ('bank_account', models.ForeignKey('payment_orders.bankaccount', on_delete=models.PROTECT, null=True, blank=True)),
+                ('purchase_order', models.ForeignKey('quotation_maps.PurchaseOrder', on_delete=models.SET_NULL, null=True, blank=True)),
+                ('purchase_order_reference', models.CharField(max_length=80, blank=True)),
+                ('description', models.TextField(blank=True)),
+                ('reference', models.CharField(max_length=255, blank=True)),
+                ('invoice_number', models.CharField(max_length=255, blank=True)),
+                ('notes', models.TextField(blank=True)),
+                ('amount', models.DecimalField(max_digits=16, decimal_places=2)),
+                ('due_date', models.DateField()),
+                ('payment_method', models.CharField(max_length=40, blank=True)),
+                ('created_by', models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='payment_orders_created')),
+                ('decided_by', models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name='payment_orders_decided')),
+                ('decided_at', models.DateTimeField(null=True, blank=True)),
+                ('first_approved_at', models.DateTimeField(null=True, blank=True)),
+                ('decision_reason', models.TextField(blank=True)),
+                ('created_at', models.DateTimeField(auto_now_add=True)),
+                ('updated_at', models.DateTimeField(auto_now=True)),
+            ],
+            options={'ordering': ('-id',)},
+        ),
+        migrations.CreateModel(
+            name='PaymentOrderEvent',
+            fields=[
+                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
+                ('order_id', models.PositiveBigIntegerField(db_index=True)),
+                ('pc', models.CharField(max_length=20)),
+                ('previous_pc', models.CharField(max_length=20, blank=True)),
+                ('actor', models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)),
+                ('action', models.CharField(max_length=20)),
+                ('changes', models.JSONField(default=dict)),
+                ('created_at', models.DateTimeField(auto_now_add=True)),
+            ],
+            options={'ordering': ('-id',)},
+        ),
+        migrations.AddConstraint(model_name='costcenter', constraint=models.UniqueConstraint(fields=('category', 'legacy_id'), name='op_center_legacy_identity')),
+    ]

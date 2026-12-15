@@ -55,6 +55,7 @@ INSTALLED_APPS = [
     "memorando_remessas.apps.MemorandoRemessasConfig",
     "material_requisitions.apps.MaterialRequisitionsConfig",
     "quotation_maps",
+    "payment_orders.apps.PaymentOrdersConfig",
 ]
 
 
@@ -390,3 +391,7 @@ HUB_ORDERS_INTEGRATION_KEY = os.environ.get("HUB_ORDERS_INTEGRATION_KEY", "")
 
 # Endereço interno do Flask (somente backend, por exemplo http://bff-flask-daruix:8000).
 ORDERS_LEGACY_API_URL = os.environ.get("ORDERS_LEGACY_API_URL", "")
+
+
+# PCs administrativos adicionais, confirmados pelo operador, separados por virgula.
+PAYMENT_ORDER_ADMIN_PCS = config_list("PAYMENT_ORDER_ADMIN_PCS")
