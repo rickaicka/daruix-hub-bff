@@ -657,7 +657,8 @@ def pdf_filename_prefix(data):
     import re
     pc = re.sub(r"[^A-Za-z0-9_.-]+", "-", data.get("proposal_code") or "ORCAMENTO").strip(".") or "ORCAMENTO"
     audience = "CLIENTE" if data["audience"] == "CLIENT" else "DARUIX"
-    return f"{pc}-R{data['revision']:02d}-{audience}"
+    revision_suffix = f"-R{data['revision']:02d}" if data['revision'] else ""
+    return f"{pc}{revision_suffix}-{audience}"
 
 
 def render_pdf_bundle(data):

@@ -41,7 +41,7 @@ def heading_lines(data):
         f"Serviços: {data.get('services_name') or project or 'Não informado'}",
         f'Empresa: {COMPANY}',
         f"Data: {data['date']}",
-        f"REVISÃO Nº {int(data['revision']):02d}   |   Orçamento: {data['number']}"
+        (f"REVISÃO Nº {int(data['revision']):02d}   |   " if data['revision'] else "") + f"Orçamento: {data['number']}"
         + ('   |   USO INTERNO DARUIX' if data['audience'] == 'DARUIX' else ''),
     ]
 

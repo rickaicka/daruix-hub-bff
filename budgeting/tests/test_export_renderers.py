@@ -14,7 +14,25 @@ from budgeting.services.budget_export_branding import COMPANY, work_location
 
 class ExportRenderersTests(TestCase):
     def setUp(self):
-        self.data = json.loads((Path(__file__).parent / 'fixtures/export_pc25017.json').read_text())
+        self.data = json.loads(
+            (Path(__file__).parent / 'fixtures/export_pc25017.json').read_text(
+                encoding='utf-8-sig'
+            )
+        )
+
+    def _find_row(self, sheet, label):
+        rows = [cell.row for cell in sheet['A'] if cell.value == label]
+        self.assertEqual(len(rows), 1, f'Linha {label!r} em {sheet.title}')
+        return rows[0]
+
+    def test_revision_one_display(self):
+        from budgeting.services.budget_export_branding import heading_lines
+        from budgeting.services.budget_export_renderers import pdf_filename_prefix
+        self.assertNotIn("REVISÃO Nº", heading_lines(self.data)[-1])
+        self.assertNotIn("-R00", pdf_filename_prefix(self.data))
+        revised = dict(self.data, revision=1)
+        self.assertIn("REVISÃO Nº 01", heading_lines(revised)[-1])
+        self.assertIn("-R01-", pdf_filename_prefix(revised))
 
     def test_client_excel_has_only_six_columns_and_no_internal_content(self):
         data = deepcopy(self.data)
@@ -32,22 +50,32 @@ class ExportRenderersTests(TestCase):
         for term in ('SEGREDO_INTERNO', 'BDI', 'DESPESAS INDIRETAS', '13110.4775'):
             self.assertNotIn(term, text)
         self.assertEqual(sheet['F11'].value, 22000)  # total da etapa na própria linha da etapa
-        self.assertEqual(sheet['F16'].value, 22000)  # total geral
+        total_row = self._find_row(sheet, 'TOTAL GERAL')
+        self.assertEqual(sheet.cell(total_row, 6).value, 22000)  # total geral
 
     def test_internal_excel_has_formulas_and_correct_cost_and_sale_totals(self):
         output = render_xlsx(self.data)
         formulas = openpyxl.load_workbook(BytesIO(output), data_only=False)
         values = openpyxl.load_workbook(BytesIO(output), data_only=True)
         self.assertEqual(set(formulas.sheetnames), {'Planilha', 'DI', 'DI Auxiliares', 'BDI', 'Composições'})
-        self.assertEqual(values['Planilha']['F11'].value, 22000)
-        self.assertEqual(values['Planilha']['F16'].value, 22000)
-        self.assertEqual(values['Planilha']['N16'].value, 16800)
-        self.assertEqual(values['Planilha']['S12'].value, 13879.79)
-        self.assertEqual(values['Planilha']['T12'].value, 0)
+        sheet = values['Planilha']
+        formula_sheet = formulas['Planilha']
+        total_row = self._find_row(sheet, 'TOTAL GERAL')
+        first_item_row = self._find_row(sheet, '1.1')
+        self.assertEqual(sheet['F11'].value, 22000)
+        self.assertEqual(sheet.cell(total_row, 6).value, 22000)
+        self.assertEqual(sheet.cell(total_row, 10).value, 0)
+        self.assertEqual(sheet.cell(total_row, 11).value, 16800)
+        self.assertEqual(sheet.cell(total_row, 12).value, 16800)
+        self.assertEqual(sheet.cell(first_item_row, 5).value, 13879.79)
+        self.assertEqual(sheet.cell(first_item_row, 6).value, 13879.79)
+        # Totais devem ser formulas que referenciam os subtotais das etapas.
+        for column in ('F', 'J', 'K', 'L'):
+            cell = formula_sheet[f'{column}{total_row}']
+            self.assertEqual(cell.data_type, 'f')
+            self.assertIn(f'{column}11', cell.value.replace('$', ''))
         self.assertAlmostEqual(values['BDI']['B17'].value, 1.309712613574, places=12)
         self.assertAlmostEqual(values['BDI']['B12'].value, 2445.081175, places=8)
-        self.assertEqual(formulas['Planilha']['P12'].value, '=IF(O12="Sim",\'BDI\'!$B$17,1)')
-        self.assertEqual(formulas['Planilha']['Q12'].value, '=IF(O12="Sim",ROUND(J12*P12,2),J12)')
         self.assertIn('DI_Material', formulas.defined_names)
         # Agrupador/desativado não repete os custos da folha ativa.
         self.assertEqual(values['Composições']['L11'].value, 0)
@@ -65,7 +93,7 @@ class ExportRenderersTests(TestCase):
 
     def test_internal_bundle_has_three_separate_landscape_reports(self):
         with ZipFile(BytesIO(render_pdf_bundle(self.data))) as archive:
-            self.assertEqual(archive.namelist(), [f'PC25017-R00-DARUIX-{kind}.pdf' for kind in ('PLANILHA', 'BDI', 'DI')])
+            self.assertEqual(archive.namelist(), [f'PC25017-DARUIX-{kind}.pdf' for kind in ('PLANILHA', 'BDI', 'DI')])
             self.assertIsNone(archive.testzip())
             texts = {}
             for name in archive.namelist():
@@ -75,8 +103,10 @@ class ExportRenderersTests(TestCase):
                 for page in pdf.pages:
                     self.assertGreater(float(page.mediabox.width), float(page.mediabox.height))
                     self.assertEqual(page.get('/Rotate', 0) % 360, 0)
-            for term in ('22.000,00', 'CUSTOS E FORMAÇÃO', 'INSUMO_INTERNO_DESATIVADO'):
+            for term in ('22.000,00', '16.800,00', 'PLANILHA ORÇAMENTÁRIA',
+                         'Subcomposição de demonstração', 'Mão de obra detalhada de demonstração'):
                 self.assertIn(term, texts['PLANILHA'])
+            self.assertNotIn('INSUMO_INTERNO_DESATIVADO', texts['PLANILHA'])
             self.assertNotIn('MEMÓRIA DE BDI', texts['PLANILHA'])
             self.assertNotIn('DESPESAS INDIRETAS', texts['PLANILHA'])
             self.assertIn('22.003,17', texts['BDI'])
@@ -88,28 +118,24 @@ class ExportRenderersTests(TestCase):
             self.assertIn('Alimentação pessoal direto', texts['DI'])
             self.assertNotIn('INSUMO_INTERNO_DESATIVADO', texts['DI'])
 
-    def test_client_bundle_has_three_reports_without_calculation_details(self):
+    def test_client_bundle_has_only_budget_without_calculation_details(self):
         data = deepcopy(self.data); data['audience'] = 'CLIENT'
-        # O renderizador também filtra, mesmo se receber a memória completa.
+        # Mesmo com memoria completa, o cliente recebe apenas a planilha.
         with ZipFile(BytesIO(render_pdf_bundle(data))) as archive:
-            self.assertEqual(archive.namelist(), [f'PC25017-R00-CLIENTE-{kind}.pdf' for kind in ('PLANILHA', 'BDI', 'DI')])
-            texts = {}
-            for name in archive.namelist():
-                pdf = PdfReader(BytesIO(archive.read(name)))
-                text = '\n'.join(page.extract_text() for page in pdf.pages)
-                texts[name.split('-')[-1][:-4]] = text
-                for term in ('ARRED(', 'CUSTOS E FORMAÇÃO', 'MEMÓRIA DE BDI', 'Fator BDI',
-                             'INSUMO_INTERNO_DESATIVADO', 'Base sem arredondamento', '13.110,4775',
-                             'Coeficientes', 'USO INTERNO', 'D / (1 -', 'Lucro / administração'):
-                    self.assertNotIn(term, text)
-                for page in pdf.pages:
-                    self.assertGreater(float(page.mediabox.width), float(page.mediabox.height))
-                    self.assertEqual(page.get('/Rotate', 0) % 360, 0)
-            self.assertIn('22.000,00', texts['PLANILHA'])
-            self.assertNotIn('BDI', texts['PLANILHA'])
-            self.assertIn('30,9713%', texts['BDI'])
-            self.assertIn('2.445,08', texts['DI'])
-            self.assertNotIn('Mão de obra', texts['DI'])
+            self.assertEqual(archive.namelist(), ['PC25017-CLIENTE-PLANILHA.pdf'])
+            self.assertIsNone(archive.testzip())
+            pdf = PdfReader(BytesIO(archive.read('PC25017-CLIENTE-PLANILHA.pdf')))
+            text = '\n'.join(page.extract_text() for page in pdf.pages)
+            for term in ('ARRED(', 'CUSTOS E FORMAÇÃO', 'MEMÓRIA DE BDI', 'Fator BDI',
+                         'INSUMO_INTERNO_DESATIVADO', 'Base sem arredondamento', '13.110,4775',
+                         'Coeficientes', 'USO INTERNO', 'D / (1 -', 'Lucro / administração',
+                         'BDI', 'DESPESAS INDIRETAS', '10.600,00'):
+                self.assertNotIn(term, text)
+            for page in pdf.pages:
+                self.assertGreater(float(page.mediabox.width), float(page.mediabox.height))
+                self.assertEqual(page.get('/Rotate', 0) % 360, 0)
+            self.assertIn('22.000,00', text)
+            self.assertIn('13.879,79', text)
 
     def test_pdf_rejects_unknown_audience_and_document(self):
         with self.assertRaises(ValueError):
@@ -133,7 +159,7 @@ class ExportRenderersTests(TestCase):
         self.assertGreater(len(pdf.pages), 1)
         for page in pdf.pages:
             self.assertIn('Discriminação', page.extract_text())
-            for text in ('PC25017', 'Cliente:', 'Local:', 'Serviços:', 'Empresa:', 'REVISÃO Nº'):
+            for text in ('PC25017', 'Cliente:', 'Local:', 'Serviços:', 'Empresa:', 'Orçamento:'):
                 self.assertIn(text, page.extract_text())
             self.assertGreaterEqual(len(page.images), 1)
 
@@ -145,7 +171,8 @@ class ExportRenderersTests(TestCase):
             row3 = ' '.join(str(cell.value) for cell in sheet[3] if cell.value is not None)
             row7 = ' '.join(str(cell.value) for cell in sheet[7] if cell.value is not None)
             self.assertIn('Local: ' + data['work_location'], row3)
-            self.assertIn('REVISÃO Nº 00', row7)
+            self.assertIn('Orçamento:', row7)
+            self.assertNotIn('REVISÃO Nº', row7)
             self.assertEqual(len(sheet._images), 1)
             self.assertEqual(sheet.print_title_rows, '$1:$10')
             self.assertEqual(sheet.freeze_panes, 'C11')

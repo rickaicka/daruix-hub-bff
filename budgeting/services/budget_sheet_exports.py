@@ -210,7 +210,8 @@ def _export(sheet_id, audience, file_format, document="PLANILHA"):
     suffix = "CLIENTE" if audience == "CLIENT" else "DARUIX"
     if file_format == "pdf":
         suffix += f"-{document}"
-    return content, f"{budget_number}-R{sheet.revision:02d}-{suffix}.{file_format}"
+    revision_suffix = f"-R{sheet.revision:02d}" if sheet.revision else ""
+    return content, f"{budget_number}{revision_suffix}-{suffix}.{file_format}"
 
 
 def export_budget_sheet_xlsx(sheet_id: int, audience: ExportAudience) -> tuple[bytes, str]:
