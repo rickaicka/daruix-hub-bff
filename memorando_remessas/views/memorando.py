@@ -32,7 +32,7 @@ from rest_framework.viewsets import ModelViewSet
 
 from memorando_remessas.filters import ShipmentMemoFilter
 from memorando_remessas.services.recebimento_service import (
-    LEGACY_RECEIPT_FIELDS, RECEIPT_FIELDS,
+    LEGACY_RECEIPT_FIELDS, RECEIPT_FIELDS, RECEIPT_ALLOWED_STATUSES,
     ShipmentMemoReceiptSerializer, register_receipt,
 )
 from memorando_remessas.models import (
@@ -271,7 +271,7 @@ class ShipmentMemoViewSet(ModelViewSet):
 
     @extend_schema(
         tags=["memorando-remessas/memorandos"],
-        summary="Registrar recebimento do memorando enviado",
+        summary="Registrar recebimento físico do memorando enviado ou com falha no envio",
         request=ShipmentMemoReceiptSerializer,
         responses={200: ShipmentMemoSerializer},
     )
@@ -285,7 +285,7 @@ class ShipmentMemoViewSet(ModelViewSet):
         keys = set(request.data.keys()) if hasattr(request.data, "keys") else set()
         if RECEIPT_FIELDS <= keys <= LEGACY_RECEIPT_FIELDS:
             memo = self.get_object()
-            if memo.is_sent:
+            if memo.status in RECEIPT_ALLOWED_STATUSES:
                 return self._save_receipt(memo, {
                     field: request.data[field] for field in RECEIPT_FIELDS
                 })

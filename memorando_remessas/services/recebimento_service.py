@@ -1,9 +1,9 @@
-"""Record receipt without reopening or changing a sent shipment memo."""
+"""Record physical receipt independently of electronic delivery success."""
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import serializers
 
-from memorando_remessas.models import ShipmentMemo, ShipmentMemoHistoryAction
+from memorando_remessas.models import ShipmentMemo, ShipmentMemoHistoryAction, ShipmentMemoStatus
 from memorando_remessas.services.historico_service import (
     register_shipment_memo_history,
     serialize_shipment_memo_state,
@@ -12,6 +12,7 @@ from memorando_remessas.services.memorando_service import _validate_actor
 
 
 RECEIPT_FIELDS = frozenset({'received_by_name', 'received_at'})
+RECEIPT_ALLOWED_STATUSES = frozenset({ShipmentMemoStatus.SENT, ShipmentMemoStatus.FAILED})
 # Old web/mobile clients submit the original form envelope when saving receipt.
 # Those fields are never written by the receipt operation.
 LEGACY_RECEIPT_FIELDS = RECEIPT_FIELDS | {
@@ -41,8 +42,8 @@ def _receipt_snapshot(memo):
 def register_receipt(*, shipment_memo, validated_data, user):
     _validate_actor(user)
     memo = ShipmentMemo.objects.select_for_update().get(pk=shipment_memo.pk)
-    if not memo.is_sent:
-        raise serializers.ValidationError({'detail': 'Somente memorandos enviados podem ter o recebimento registrado.'})
+    if memo.status not in RECEIPT_ALLOWED_STATUSES:
+        raise serializers.ValidationError({'detail': 'Somente memorandos enviados ou com falha no envio podem ter o recebimento registrado.'})
 
     name = validated_data['received_by_name']
     date = validated_data['received_at']

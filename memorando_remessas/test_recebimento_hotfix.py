@@ -61,13 +61,56 @@ class ReceiptHotfixTests(TestCase):
         self.assertEqual(response.status_code, 200, response.data)
         self.assert_receipt()
 
-    def test_non_sent_statuses_rejected(self):
+    def test_ineligible_statuses_rejected(self):
         for status in (ShipmentMemoStatus.DRAFT, ShipmentMemoStatus.PROCESSING,
-                       ShipmentMemoStatus.FAILED, ShipmentMemoStatus.CANCELLED):
+                       ShipmentMemoStatus.CANCELLED):
             ShipmentMemo.objects.filter(pk=self.memo.pk).update(status=status)
             response = self.client.patch(self.url + 'recebimento/', self.receipt, format='json')
             self.assertEqual(response.status_code, 400, response.data)
         self.assertFalse(ShipmentMemoHistory.objects.filter(shipment_memo=self.memo).exists())
+
+    def _mark_failed(self):
+        ShipmentMemo.objects.filter(pk=self.memo.pk).update(
+            status=ShipmentMemoStatus.FAILED, sent_by=None, sent_at=None,
+            last_send_error='SMTP failure',
+        )
+
+    def _assert_failed_receipt(self):
+        memo = ShipmentMemo.objects.get(pk=self.memo.pk)
+        self.assertEqual(memo.status, ShipmentMemoStatus.FAILED)
+        self.assertIsNone(memo.sent_at)
+        self.assertIsNone(memo.sent_by_id)
+        self.assertEqual(memo.last_send_error, 'SMTP failure')
+        self.assertEqual(memo.received_by_name, 'Recebedora')
+        self.assertEqual(memo.received_at, date(2026, 12, 15))
+        self.assertEqual(memo.subject, 'Original')
+        self.assertEqual(memo.notes, 'Preservar')
+        self.assertEqual(memo.attention_to, 'Original')
+        self.assertEqual(memo.shipping_date, date(2026, 12, 15))
+        self.assertEqual(memo.legacy_work_id, 519)
+        event = ShipmentMemoHistory.objects.get(shipment_memo=memo)
+        self.assertEqual(event.metadata['operation'], 'RECEIPT')
+        self.assertEqual(event.actor_id, self.actor.pk)
+        self.assertEqual(event.after_data['status'], ShipmentMemoStatus.FAILED)
+
+    def test_failed_receipt_legacy_payload(self):
+        self._mark_failed()
+        response = self.client.patch(self.url, {
+            'legacy_work_id': 519, 'shipping_date': '2026-12-15',
+            'subject': '', 'attention_to': '', 'notes': '', 'option_ids': [], **self.receipt,
+        }, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self._assert_failed_receipt()
+        response = self.client.patch(self.url, {'subject': 'Alteração'}, format='json')
+        self.assertEqual(response.status_code, 400, response.data)
+        self._assert_failed_receipt()
+
+    def test_failed_receipt_dedicated_and_idempotent(self):
+        self._mark_failed()
+        for _ in range(2):
+            response = self.client.patch(self.url + 'recebimento/', self.receipt, format='json')
+            self.assertEqual(response.status_code, 200, response.data)
+        self._assert_failed_receipt()
 
     def test_original_update_still_blocked(self):
         response = self.client.patch(self.url, {'subject': 'Alteração'}, format='json')
