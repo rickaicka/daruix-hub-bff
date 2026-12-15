@@ -62,7 +62,7 @@ class PurchaseOrder(models.Model):
         QUOTATION_MAP = "QUOTATION_MAP", "Mapa de Cotação"
         MANUAL = "MANUAL", "Avulsa"
 
-    revision = models.PositiveIntegerField(default=1)
+    revision = models.PositiveIntegerField(default=0)
     origin = models.CharField(max_length=20, choices=Origin.choices, default=Origin.QUOTATION_MAP, db_index=True)
     proposal = models.ForeignKey("commercial.Proposal", on_delete=models.PROTECT, related_name="purchase_orders")
     issuer = models.ForeignKey("accounts.User", null=True, blank=True, on_delete=models.SET_NULL, related_name="purchase_orders_issued")
@@ -156,6 +156,7 @@ class LaborContract(models.Model):
 
 
 class PurchaseOrderDocument(models.Model):
+    legacy_revision_numbering = models.BooleanField(default=False)
     order = models.OneToOneField(PurchaseOrder, primary_key=True, on_delete=models.CASCADE)
     content = models.BinaryField(editable=False)
 
@@ -178,6 +179,8 @@ class PurchaseOrderChange(models.Model):
     reason = models.TextField()
     decision_note = models.TextField(blank=True)
     base_revision = models.PositiveIntegerField()
+    previous_pdf_legacy_numbering = models.BooleanField(default=False)
+    revised_pdf_legacy_numbering = models.BooleanField(default=False)
     before = models.JSONField()
     after = models.JSONField(null=True, blank=True)
     proposed = models.JSONField(null=True, blank=True)

@@ -19,7 +19,7 @@ from .services import can_manage
 from .order_calculation import RATE_FIELDS, line_amounts, order_amounts
 from .catalog_ordering import catalog_sort_key
 from .order_changes import OrderChangeActions, changes_data, can_request, can_approve, OPEN
-from django.db.models import OuterRef, Subquery
+from django.db.models import Exists, OuterRef, Subquery
 from .models import PurchaseOrderChange
 
 
@@ -130,12 +130,15 @@ def amounts(lines, terms):
 def summary(order, detail=False):
     data = dict(id=order.pk, code=order.code, proposal=order.proposal_id, pc=order.proposal.code,
                 work=order.proposal.work_name, origin=order.origin, supplier=order.supplier_id, revision=order.revision, change_status=getattr(order,'change_status',None),
+                pdf_legacy_numbering=bool(getattr(order, 'pdf_legacy_numbering', False)),
                 supplier_name=order.supplier_snapshot.get('name', order.supplier.name),
                 quotation_map=order.quotation_map.code if order.quotation_map else None,
                 labor_contract=order.labor_contract_id, labor_contract_number=order.labor_contract.number if order.labor_contract else None,
                 created_at=order.created_at, promised_delivery_at=order.promised_delivery_at, delivered_at=order.delivered_at,
                 status='DELIVERED' if order.delivered_at else 'GENERATED', total=str(order.total))
     if detail:
+        if not hasattr(order, 'pdf_legacy_numbering'):
+            data['pdf_legacy_numbering'] = PurchaseOrderDocument.objects.filter(order=order, legacy_revision_numbering=True).exists()
         data.update(lines=order.lines, terms=order.terms, supplier_snapshot=order.supplier_snapshot,
                     issuer=getattr(order.issuer, 'name', '') or getattr(order.issuer, 'username', ''))
     return data
@@ -144,7 +147,7 @@ def summary(order, detail=False):
 class ManualOrderActions(OrderChangeActions):
     """Mixin for existing PurchaseOrderDeliveryView; URL and PDF stay unchanged."""
     def get_queryset(self):
-        return PurchaseOrder.objects.select_related('proposal', 'supplier', 'labor_contract', 'quotation_map', 'issuer').annotate(change_status=Subquery(PurchaseOrderChange.objects.filter(order_id=OuterRef('pk'),status__in=OPEN).values('status')[:1])).order_by('-created_at', '-pk')
+        return PurchaseOrder.objects.select_related('proposal', 'supplier', 'labor_contract', 'quotation_map', 'issuer').annotate(pdf_legacy_numbering=Exists(PurchaseOrderDocument.objects.filter(order_id=OuterRef('pk'), legacy_revision_numbering=True)), change_status=Subquery(PurchaseOrderChange.objects.filter(order_id=OuterRef('pk'),status__in=OPEN).values('status')[:1])).order_by('-created_at', '-pk')
 
     def list(self, request):
         qs = self.get_queryset()
@@ -212,7 +215,7 @@ class ManualOrderActions(OrderChangeActions):
             supply_rows = Supply.objects.select_related('unit_measure').in_bulk(supply_ids)
             # Unidade da versão mais recente, igual à pesquisa individual existente.
             from budgeting.models import ServiceCompositionVersion
-            from django.db.models import OuterRef, Subquery
+            from django.db.models import Exists, OuterRef, Subquery
             latest_unit = ServiceCompositionVersion.objects.filter(composition_id=OuterRef('pk')).order_by('-number').values('unit')[:1]
             composition_units = dict(ServiceComposition.objects.filter(pk__in=composition_ids).annotate(catalog_unit=Subquery(latest_unit)).values_list('pk', 'catalog_unit'))
             results = []

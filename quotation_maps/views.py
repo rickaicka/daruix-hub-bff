@@ -420,11 +420,15 @@ class PurchaseOrderDeliveryView(ManualOrderActions, viewsets.GenericViewSet):
     @action(detail=True, methods=["get"], url_path="pdf")
     def pdf(self, request, pk=None):
         order = get_object_or_404(PurchaseOrder, pk=pk)
-        document = PurchaseOrderDocument.objects.filter(order=order).first() if order.revision > 1 else None
+        document = PurchaseOrderDocument.objects.filter(order=order).first() if order.revision > 0 else None
         content = bytes(document.content) if document else render_order_pdf(order_context(order))
         response = HttpResponse(content, content_type="application/pdf")
         response["Cache-Control"] = "private, no-store"
-        response["Content-Disposition"] = content_disposition_header(True, f"{order.code}.pdf")
+        legacy = bool(document and document.legacy_revision_numbering)
+        suffix = f"-R{order.revision + int(legacy):02d}" if order.revision or legacy else ""
+        if legacy:
+            suffix += "-numeracao-anterior"
+        response["Content-Disposition"] = content_disposition_header(True, f"{order.code}{suffix}.pdf")
         return response
 
     @action(detail=True, methods=["patch"], url_path="delivery")

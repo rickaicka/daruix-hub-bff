@@ -84,7 +84,7 @@ def order_context(order):
     instructions = (proposal.commercial_details or {}).get("instructions") or {}
     defaults = proposal_addresses(proposal)
     reference = f"{proposal.code}  ·  {quotation.code}  ·  {requisition.number}" if quotation else f"{proposal.code}  ·  OC avulsa"
-    if getattr(order, 'revision', 1) > 1:
+    if getattr(order, 'revision', 0) > 0:
         reference += f"  ·  Revisão {order.revision:02}"
     custom = terms.get("addresses", {})
     return dict(code=order.code, date=timezone.localdate(order.created_at).strftime("%d/%m/%Y"),

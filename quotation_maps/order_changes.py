@@ -55,7 +55,7 @@ def change_summary(c):
     if c.status in (S.PENDING, S.APPROVED) and c.approval_limit_used is None:
         current_limit = str(max(Decimal('0.00'), c.requester.approval_limit or Decimal('0.00')))
     return dict(id=c.pk, status=c.status, reason=c.reason, decision_note=c.decision_note,
-                base_revision=c.base_revision, requester=name(c.requester), decided_by=name(c.decided_by),
+                base_revision=c.base_revision, previous_pdf_legacy_numbering=c.previous_pdf_legacy_numbering, revised_pdf_legacy_numbering=c.revised_pdf_legacy_numbering, requester=name(c.requester), decided_by=name(c.decided_by),
                 requested_at=c.requested_at, decided_at=c.decided_at, applied_at=c.applied_at, cancelled_by=name(c.cancelled_by), cancelled_at=c.cancelled_at,
                 before_total=c.before.get('total'), after_total=(c.after or {}).get('total'),
                 proposed_total=(c.proposed or {}).get('total'), revision_delta=str(c.revision_delta) if c.revision_delta is not None else None,
@@ -269,6 +269,8 @@ def apply_proposed(order, change, proposed, contracts):
     validate_contract(order, contract_id, contracts)
     previous_document = PurchaseOrderDocument.objects.filter(order=order).first()
     change.previous_pdf = bytes(previous_document.content) if previous_document else render(order_context(order))
+    change.previous_pdf_legacy_numbering = bool(previous_document and previous_document.legacy_revision_numbering)
+    change.revised_pdf_legacy_numbering = False
     order.lines = proposed['lines']; order.terms = proposed['terms']; order.total = Decimal(proposed['total'])
     order.promised_delivery_at = date.fromisoformat(proposed['promised_delivery_at']) if proposed['promised_delivery_at'] else None
     order.supplier_snapshot = proposed['supplier_snapshot']; order.labor_contract_id = contract_id; order.revision += 1
@@ -276,9 +278,9 @@ def apply_proposed(order, change, proposed, contracts):
     if ids:
         LaborContract.objects.filter(pk__in=ids).update(version=F('version')+1)
     change.revised_pdf = render(order_context(order))
-    PurchaseOrderDocument.objects.update_or_create(order=order,defaults={'content':change.revised_pdf})
+    PurchaseOrderDocument.objects.update_or_create(order=order,defaults={'content':change.revised_pdf, 'legacy_revision_numbering':False})
     change.after = snapshot(order); change.status = S.APPLIED; change.applied_at = timezone.now()
-    change.save(update_fields=['previous_pdf','revised_pdf','after','status','applied_at'])
+    change.save(update_fields=['previous_pdf','revised_pdf','previous_pdf_legacy_numbering','revised_pdf_legacy_numbering','after','status','applied_at'])
 
 
 class OrderChangeActions:
@@ -409,5 +411,9 @@ class OrderChangeActions:
         revision=c.base_revision if old else c.base_revision+1
         response=HttpResponse(bytes(content),content_type='application/pdf')
         response['Cache-Control']='private, no-store'
-        response['Content-Disposition']=content_disposition_header(True,f'{c.order.code}-R{revision:02}.pdf')
+        legacy = c.previous_pdf_legacy_numbering if old else c.revised_pdf_legacy_numbering
+        suffix = f'-R{revision + int(legacy):02d}' if revision or legacy else ''
+        if legacy:
+            suffix += '-numeracao-anterior'
+        response['Content-Disposition']=content_disposition_header(True,f'{c.order.code}{suffix}.pdf')
         return response
