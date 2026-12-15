@@ -21,6 +21,7 @@ from .policy import (ADMIN, BOARD, HR, READ_ROLES, CREATE_ROLES, ADMIN_PC_ROLES,
                      APPROVAL_ROLES, can_see, can_edit, role_of, normalize_pc, operational_pc,
                      administrative_pc_codes)
 from .serializers import PaymentOrderSerializer, EventSerializer
+from .legacy_oc_catalog import list_legacy_purchase_orders
 
 
 class Pagination(PageNumberPagination):
@@ -246,6 +247,18 @@ class CatalogView(APIView):
             qs = qs.filter(**{f'{field}__icontains': search})
         paginator = Pagination()
         records = qs.order_by(field, 'id').values(*fields)
+        if resource == 'purchase-orders':
+            records = [{**row, 'origin': 'HUB'} for row in records]
+            # Legacy lookups are scoped to the selected PC; do not fetch the
+            # full Access OC history when a form has not selected a PC yet.
+            pc = normalize_pc(request.query_params.get('pc'))
+            if len(pc) > 20:
+                raise ValidationError('PC inválido.')
+            if pc and can_see(role, pc, 'COMUM'):
+                query = request.query_params.get('search', '').strip().casefold()
+                legacy = list_legacy_purchase_orders(pc)
+                records.extend(row for row in legacy if query in row['code'].casefold())
+            records.sort(key=lambda row: (row['code'], row['origin'], row.get('id') or row.get('legacy_id') or 0))
         if resource == 'pcs' and role in ADMIN_PC_ROLES:
             records = list(records)
             existing = {normalize_pc(row['code']) for row in records}

@@ -1,6 +1,7 @@
 from rest_framework import serializers
 from commercial.models import Proposal
 from .models import PaymentOrder, PaymentOrderEvent
+from .legacy_oc_catalog import list_legacy_purchase_orders
 from .policy import can_see, normalize_pc, role_of, HR, ADMIN_PC_ROLES, administrative_pc_codes, can_edit, APPROVAL_ROLES, ADMIN
 
 
@@ -57,8 +58,17 @@ class PaymentOrderSerializer(serializers.ModelSerializer):
         order = value('purchase_order')
         if order and normalize_pc(order.proposal.code) != pc:
             raise serializers.ValidationError({'purchase_order': 'OC não pertence ao PC.'})
-        if order and (not instance or 'purchase_order' in attrs):
-            attrs['purchase_order_reference'] = order.code
+        if order:
+            if not instance or any(key in attrs for key in ('pc', 'purchase_order', 'purchase_order_reference')):
+                # FK is authoritative for Hub OCs.
+                attrs['purchase_order_reference'] = order.code
+        elif not instance or any(key in attrs for key in ('pc', 'purchase_order', 'purchase_order_reference')):
+            reference = str(value('purchase_order_reference') or '').strip()
+            if reference:
+                matches = [row for row in list_legacy_purchase_orders(pc) if row['code'] == reference]
+                if len(matches) != 1:
+                    raise serializers.ValidationError({'purchase_order_reference': 'OC legada não encontrada ou ambígua neste PC.'})
+            attrs['purchase_order_reference'] = reference
         return attrs
 
 
