@@ -56,6 +56,7 @@ INSTALLED_APPS = [
     "material_requisitions.apps.MaterialRequisitionsConfig",
     "quotation_maps",
     "payment_orders.apps.PaymentOrdersConfig",
+    "fiscal_invoices.apps.FiscalInvoicesConfig",
 ]
 
 

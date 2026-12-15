@@ -82,6 +82,13 @@ class LegacyBridgeClient:
                                 query={"pc": pc})
         return self._expect_dict(payload, "catálogo de OCs para pagamentos")
 
+    def list_fiscal_invoices(self, *, pc: str, oc_code: int,
+                             after_id: int | None = None, limit: int = 100) -> dict[str, Any]:
+        payload = self._request("GET", "/v1/fiscal-invoices/", query={
+            "pc": pc, "oc_code": oc_code, "after_id": after_id, "limit": limit,
+        })
+        return self._expect_dict(payload, "rastreamento de notas fiscais")
+
     def list_clients(self, search: str, limit: int) -> list[dict[str, Any]]:
         payload = self._request(
             "GET",
