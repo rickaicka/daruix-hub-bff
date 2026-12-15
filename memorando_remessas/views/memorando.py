@@ -31,6 +31,10 @@ from rest_framework.response import Response
 from rest_framework.viewsets import ModelViewSet
 
 from memorando_remessas.filters import ShipmentMemoFilter
+from memorando_remessas.services.recebimento_service import (
+    LEGACY_RECEIPT_FIELDS, RECEIPT_FIELDS,
+    ShipmentMemoReceiptSerializer, register_receipt,
+)
 from memorando_remessas.models import (
     ShipmentMemo,
     ShipmentMemoOption,
@@ -222,6 +226,7 @@ class ShipmentMemoViewSet(ModelViewSet):
         elif self.action in [
             "update",
             "partial_update",
+            "receive_memo",
         ]:
             permission_classes.append(
                 HasShipmentMemoUpdatePermission
@@ -254,6 +259,37 @@ class ShipmentMemoViewSet(ModelViewSet):
             permission_class()
             for permission_class in permission_classes
         ]
+
+    def _save_receipt(self, memo, data):
+        serializer = ShipmentMemoReceiptSerializer(data=data)
+        serializer.is_valid(raise_exception=True)
+        memo = register_receipt(
+            shipment_memo=memo, validated_data=serializer.validated_data,
+            user=self.request.user,
+        )
+        return Response(self._serialize_detail(memo))
+
+    @extend_schema(
+        tags=["memorando-remessas/memorandos"],
+        summary="Registrar recebimento do memorando enviado",
+        request=ShipmentMemoReceiptSerializer,
+        responses={200: ShipmentMemoSerializer},
+    )
+    @action(detail=True, methods=["patch"], url_path="recebimento", url_name="recebimento")
+    def receive_memo(self, request, pk=None):
+        return self._save_receipt(self.get_object(), request.data)
+
+    def partial_update(self, request, *args, **kwargs):
+        # Compatibility with already deployed clients. Only the exact receipt
+        # envelope is accepted, and no original memo content is ever changed.
+        keys = set(request.data.keys()) if hasattr(request.data, "keys") else set()
+        if RECEIPT_FIELDS <= keys <= LEGACY_RECEIPT_FIELDS:
+            memo = self.get_object()
+            if memo.is_sent:
+                return self._save_receipt(memo, {
+                    field: request.data[field] for field in RECEIPT_FIELDS
+                })
+        return super().partial_update(request, *args, **kwargs)
 
     @staticmethod
     def _completar_emitente(data):
