@@ -90,15 +90,58 @@ TEXT_PROMPT = ("Extraia somente os campos solicitados a partir dos trechos OCR. 
 TEXT_HINTS = {
     'number': 'número da nota/fatura, não OC, contrato ou protocolo',
     'series': 'série fiscal, não DPS', 'issue_date': 'emissão AAAA-MM-DD, não vencimento',
-    'issuer_name': 'razão social do emitente', 'trade_name': 'fantasia explícita do emitente',
+    'issuer_name': 'razão social do emitente; compare trechos repetidos e corrija somente caracteres de OCR comprovados', 'trade_name': 'fantasia explícita do emitente',
     'issuer_document': 'CPF/CNPJ do emitente', 'total_value': 'total decimal, não item ou imposto',
 }
+
+
+def _needs_name_review(result):
+    """Campo preenchido não é necessariamente legível."""
+    return bool(re.search(r'[\[\]{}|<>�]', result.get('issuer_name') or ''))
+
+
+def _name_repair_supported(result, suggestions, proposed):
+    """Corrige apenas grafia de baixa confiança, com emissor e texto concordantes."""
+    from difflib import SequenceMatcher
+    from .nota_fiscal_fornecedor import normalized_name
+    if not _needs_name_review(result) or not proposed or _needs_name_review({'issuer_name': proposed}):
+        return False
+    document = _normalize('issuer_document', suggestions.get('issuer_document'))
+    original_doc = _normalize('issuer_document', result.get('issuer_document'))
+    if not document or document != original_doc:
+        return False
+    key = fiscal_key_fields(result.get('access_key') or '')
+    if key and key['issuer_document'] != document:
+        return False
+    old = normalized_name(result.get('issuer_name'))
+    new = normalized_name(proposed)
+    if not old or not new or SequenceMatcher(None, old, new).ratio() < .88:
+        return False
+    # Restringe à região do emitente de cada leitura, nunca o destinatário.
+    # O título DANFE pode aparecer no meio de uma razão social em duas linhas.
+    # Recortes de outros campos podem começar dentro do destinatário.
+    readings = re.split(r'(?m)^--- OCR alternativo ---[ \t]*$', result.get('raw_text') or '')
+    for reading in readings:
+        reading = re.split(r'(?m)^--- OCR[^\n]*---[ \t]*$', reading, maxsplit=1)[0]
+        head = re.split(r'DESTINAT[ÁA]RIO|REMETENTE|TOMADOR|TRANSPORTADOR|DADOS DOS PRODUTOS',
+                        reading, maxsplit=1, flags=re.I)[0]
+        head = re.sub(r'\bDANFE\b', ' ', head, flags=re.I)
+        if new in normalized_name(head):
+            return True
+    return False
+
+
+def _pending_fields(result):
+    pending = {k for k in REQUIRED if result.get(k) in ('', None)}
+    if _needs_name_review(result):
+        pending.add('issuer_name')
+    return pending
 
 
 def _text_fields(result):
     if result is None:
         return FIELDS
-    needed = {k for k in REQUIRED if result.get(k) in ('', None)}
+    needed = _pending_fields(result)
     if any('número da fatura não confirmado em duas regiões' in w.lower() for w in result.get('warnings', [])):
         needed.discard('number')
     # If identity is incomplete, ask for its other half as a cross-check.
@@ -216,8 +259,9 @@ def _text_evidence(result, suggestions):
             return {}
     proposed_name = _normalize('issuer_name', suggestions.get('issuer_name'))
     if proposed_name and result.get('issuer_name') and normalized_name(proposed_name) != normalized_name(result['issuer_name']):
-        result.setdefault('warnings', []).append('IA local: razão social textual divergente; sugestões descartadas.')
-        return {}
+        if not _name_repair_supported(result, suggestions, proposed_name):
+            result.setdefault('warnings', []).append('IA local: razão social textual divergente; sugestões descartadas.')
+            return {}
     for field in ('number', 'series', 'issuer_document', 'issuer_name', 'trade_name'):
         value = _normalize(field, suggestions.get(field))
         if not value:
@@ -230,6 +274,8 @@ def _text_evidence(result, suggestions):
             present = bool(re.search(r'(?<![A-Za-z0-9])' + re.escape(value) + r'(?![A-Za-z0-9])', raw, re.I))
         else:
             present = normalized_name(value) in normalized_name(raw)
+            if field == 'issuer_name' and not present:
+                present = _name_repair_supported(result, suggestions, value)
         if not present:
             suggestions.pop(field, None)
     if any('número da fatura não confirmado em duas regiões' in w.lower() for w in result.get('warnings', [])):
@@ -346,6 +392,10 @@ def merge_suggestions(result, suggestions):
             warnings.append('IA local: data incompatível com a chave fiscal; descartada.')
             continue
         if result.get(field) not in ('', None):
+            if field == 'issuer_name' and _name_repair_supported(result, suggestions, value):
+                result[field] = value
+                filled.append(field)
+                continue
             if not _same(field, value, result[field]) and field in ('issue_date', 'total_value'):
                 warnings.append('IA local: divergência em ' + LABELS[field] + '; confira o original.')
             continue
@@ -370,6 +420,8 @@ def merge_suggestions(result, suggestions):
         # Remova somente avisos de ausência, não os de incerteza.
         synonyms = {'issuer_document': ('cpf', 'cnpj'), 'issuer_name': ('razão social',), 'number': ('número',), 'issue_date': ('data de emissão',), 'total_value': ('valor total',)}
         warnings[:] = [w for w in warnings if not ('não foi possível identificar' in w.lower() and any(any(label in w.lower() for label in synonyms.get(k, (LABELS[k],))) for k in filled))]
+        if 'issuer_name' in filled and not _needs_name_review(result):
+            warnings[:] = [w for w in warnings if not w.startswith('Razão social contém caracteres de OCR duvidosos')]
         warnings.append('IA local (Qwen3-VL): sugestão para ' + ', '.join(LABELS[k] for k in filled) + '. Confira visualmente antes de salvar; não é validação fiscal.')
         # Keep warnings about uncertainty / confirmation, especially rental numbers.
         LOG.info('Leitura IA local: %d campos sugeridos', len(filled))
@@ -386,8 +438,20 @@ def complement_invoice(upload, result, *, cache_key=None):
         if evidence and not (len(evidence) == 1 and any(_same('total_value', v, result['total_value']) for v in evidence)):
             result['total_value'] = None
             result.setdefault('warnings', []).append('Valor da fatura divergente do texto reconhecido; confira o original.')
-    if all(result.get(k) not in (None, '') for k in REQUIRED):
+    # Um zero de OCR pode ser uma célula de imposto lida como total.
+    # Não altera XML nem zeros explicitamente comprovados no documento.
+    if result.get('source') == 'OCR' and result.get('total_value') in ('0', '0.00', '0,00'):
+        raw = result.get('raw_text') or ''
+        key = fiscal_key_fields(result.get('access_key') or '')
+        if (key and len(key['access_key']) == 44 and key['access_key'][20:22] == '55'
+                and _amount_evidence(result) != {'0.00'}):
+            result['total_value'] = None
+            result.setdefault('warnings', []).append('Valor zero não confirmado no total da nota; confira o original.')
+    pending = _pending_fields(result)
+    if not pending:
         return result
+    if 'issuer_name' in pending and _needs_name_review(result):
+        result.setdefault('warnings', []).append('Razão social contém caracteres de OCR duvidosos; confira o original.')
     if any('mais de uma chave fiscal' in w.lower() for w in result.get('warnings', [])):
         return result
     try:
@@ -406,7 +470,11 @@ def complement_invoice(upload, result, *, cache_key=None):
             evidence = _text_evidence(result, suggestions)
             if evidence:
                 result = merge_suggestions(result, evidence)
-            if all(result.get(k) not in (None, '') for k in REQUIRED):
+            if not _pending_fields(result):
+                return result
+            # Não iniciar outra chamada longa só por grafia: o OCR original
+            # permanece visível para conferência se a revisão textual falhar.
+            if _pending_fields(result) == {'issuer_name'} and _needs_name_review(result):
                 return result
         if not _flag('INVOICE_OLLAMA_VISION_ENABLED', '1'):
             result.setdefault('warnings', []).append('Leitura visual por IA desabilitada; confira os campos restantes no original.')

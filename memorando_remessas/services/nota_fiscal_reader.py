@@ -224,6 +224,13 @@ def _fiscal_metadata(text):
     # The access key alone does not establish the day of issuance.
     normalized = _metadata_text(text)
     if re.search(r'\bDANFE\b', normalized):
+        # Flow OCR may merge recipient name, document and issue date.
+        for m in re.finditer(
+            r'(?m)^[^\n]*\bCNPJ\s*/?\s*CP[FI]\s+DATA\s+(?:DA\s+|DE\s+)?EMISSAO[ .|]*\n'
+            r'[^\n]*?\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\s+(' + _DATE_TOKEN + r')[ .|]*$', normalized):
+            parsed = _valid_issue_date(m[1])
+            if parsed:
+                dates.add(parsed)
         for m in re.finditer(
             r'(?m)^[ \t|]*CNPJ\s*/\s*CPF[ \t|]+DATA\s+(?:DA\s+|DE\s+)?EMISSAO[ \t|]*\n(?:[ \t]*\n)?'
             r'[ \t|]*(?:\d{2}\.?\d{3}\.?\d{3}/?\d{4}-?\d{2}|\d{3}\.?\d{3}\.?\d{3}-?\d{2})'
@@ -541,6 +548,11 @@ _original_read_image = _read_image
 def _read_image(upload):
     """Segunda estratégia de OCR para fotografias com texto pequeno."""
     first = _original_read_image(upload)
+    from .nota_fiscal_runtime import fast_enabled
+    if (fast_enabled() and first.get('issuer_name')
+            and not re.search(r'[\[\]{}|<>�]', first['issuer_name'])
+            and _danfe_ready_in_text(first.get('raw_text') or '')):
+        return first
     if all(first.get(key) for key in (*_CORE_FIELDS, 'issue_date')) and (first.get('series') or not re.search(r'\bDANFE\b', first.get('raw_text', ''), re.I)):
         return first
     from PIL import Image, ImageOps
@@ -626,6 +638,9 @@ _previous_read_image = _read_image
 
 def _read_image(upload):
     first = _previous_read_image(upload)
+    from .nota_fiscal_runtime import fast_enabled
+    if fast_enabled() and _danfe_ready_in_text(first.get('raw_text') or ''):
+        return first
     if all(first.get(field) for field in _CORE_FIELDS):
         return first
     # Para DANFSe, recortes evitam que tabelas e carimbos confundam o OCR.
@@ -1220,6 +1235,21 @@ def _read_pdf(upload):
 
 
 # Uma passagem opcional focada no cabeçalho serve tanto para fotos como PDFs.
+def _danfe_ready_in_text(raw):
+    """Reutiliza evidência já lida; não modifica o resultado nem a chave."""
+    from .nota_fiscal_codigo import fiscal_key_fields, keys_from_text
+    from .nota_fiscal_foto import printed_keys, _danfe_total_values
+    keys = printed_keys(raw) | keys_from_text(raw)
+    if len(keys) != 1:
+        return False
+    fields = fiscal_key_fields(next(iter(keys)))
+    if not fields or len(fields['access_key']) != 44 or fields['access_key'][20:22] != '55':
+        return False
+    issue = _fiscal_metadata(raw).get('issue_date')
+    explicit = _danfe_total_values(raw)
+    return bool(issue and issue.startswith(fields['year_month'] + '-') and len(explicit) == 1)
+
+
 def _recover_header_metadata(image, result):
     from PIL import ImageOps
     import pytesseract
@@ -1252,7 +1282,9 @@ _METADATA_PDF = _read_pdf
 
 def _read_image(upload):
     result = _METADATA_IMAGE(upload)
-    if result.get('number') and result.get('issue_date'):
+    from .nota_fiscal_runtime import fast_enabled
+    if (result.get('number') and result.get('issue_date')) or (
+            fast_enabled() and _danfe_ready_in_text(result.get('raw_text') or '')):
         return result
     try:
         from PIL import Image, ImageOps
@@ -1484,7 +1516,11 @@ def _focused_photo_read(upload, decoded_keys):
     photo = photo_context(upload)
     if photo is None:
         return None
-    head = photo.region((0, 0, 1, .47), scale=2.5, psm=6, sharpen=True)
+    # Uma chave modelo 55 já decodificada permite incluir a área de
+    # impostos/total no primeiro OCR, sem reler toda a fotografia.
+    known_danfe = len(decoded_keys) == 1 and any(
+        len(k) == 44 and k[20:22] == '55' and fiscal_key_fields(k) for k in decoded_keys)
+    head = photo.region((0, 0, 1, .54 if known_danfe else .47), scale=2.5, psm=6, sharpen=True)
     normalized = _metadata_text(head)
     if not re.search(r'\bDANFE\b|FATURA\s+DE\s+LOCACAO', normalized):
         # Photos may include a desk or keyboard above the paper.
@@ -1499,10 +1535,15 @@ def _focused_photo_read(upload, decoded_keys):
             return None
         raw = head
         explicit, _ = danfe_amount_evidence(raw)
-        if not explicit:
-            raw += '\n--- OCR totais ---\n' + photo.region((0, .28, 1, .65), scale=2.5, psm=6, sharpen=True)
-            explicit, _ = danfe_amount_evidence(raw)
         issue = _fiscal_metadata(head)['issue_date']
+        if not explicit or not issue:
+            # Uma passagem à direita abrange emissão e total da nota, sem
+            # gastar OCR com produtos ou canhoto. Se falhar, mantém fallback.
+            box = (.62, .24, .99, .58) if not issue else (0, .28, 1, .65)
+            raw += '\n--- OCR data e totais ---\n' + photo.region(
+                box, scale=3 if not issue else 2.5, psm=6, sharpen=True)
+            explicit, _ = danfe_amount_evidence(raw)
+            issue = _fiscal_metadata(raw)['issue_date']
         if len(explicit) != 1 or not issue or not issue.startswith(fields['year_month'] + '-'):
             return None
         names = _issuer_names(head, fields['number'])
@@ -1612,6 +1653,8 @@ def read_invoice(upload):
     # QR and printed access keys are independently checked; disagreement is not
     # silently resolved by trusting the first of multiple documents.
     keys.update(keys_from_text(raw))
+    from memorando_remessas.services.nota_fiscal_foto import printed_keys
+    keys.update(printed_keys(raw))
     photo = None
     if not name.endswith('.pdf'):
         from memorando_remessas.services.nota_fiscal_foto import (
@@ -1631,6 +1674,10 @@ def read_invoice(upload):
             result['issuer_name'] = ''
             result['trade_name'] = ''
         enrich_from_key(result, keys)
+        if fields and len(fields['access_key']) == 44:
+            metadata = _fiscal_metadata(raw)
+            if not result.get('issue_date') and (metadata.get('issue_date') or '').startswith(fields['year_month'] + '-'):
+                result['issue_date'] = metadata['issue_date']
         if fields and not name.endswith('.pdf') and len(fields['access_key']) == 44:
             photo = photo or photo_context(upload)
             if photo:
