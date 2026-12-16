@@ -175,7 +175,7 @@ class ShipmentMemoAdmin(admin.ModelAdmin):
         "cost_center",
         "client_name",
         "status",
-        "revision",
+        "revision_display",
         "shipping_date",
         "primary_responsible",
         "created_by",
@@ -228,9 +228,14 @@ class ShipmentMemoAdmin(admin.ModelAdmin):
         "cancelled_by",
     ]
 
+    @admin.display(description="Revisão", ordering="revision", empty_value="—")
+    def revision_display(self, obj):
+        return f"{obj.revision:02d}" if obj and obj.revision else None
+
     readonly_fields = [
         "code",
         "sequence_number",
+        "revision_display",
         "created_at",
         "updated_at",
     ]
@@ -242,7 +247,7 @@ class ShipmentMemoAdmin(admin.ModelAdmin):
                 "fields": [
                     "code",
                     "sequence_number",
-                    "revision",
+                    "revision_display",
                     "revised_from",
                     "status",
                 ],

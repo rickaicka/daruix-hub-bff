@@ -19,6 +19,7 @@ from memorando_remessas.models import (
 from memorando_remessas.permissions import (
     SHIPMENT_MEMO_BE_RESPONSIBLE_PERMISSION,
 )
+from memorando_remessas.services.nota_fiscal_duplicidade import bloquear_concorrencia_notas, validar_duplicidade
 from memorando_remessas.services.codigo_service import (
     ShipmentMemoCodeError,
     extract_pc_number,
@@ -419,7 +420,7 @@ def create_shipment_memo(
     shipment_memo = ShipmentMemo(
         code=code,
         sequence_number=sequence_number,
-        revision=1,
+        revision=0,
         created_by=user,
         updated_by=user,
         **validated_data,
@@ -668,6 +669,9 @@ def send_shipment_memo(
 
         shipment_memo.cc_emails = cc_emails
 
+        bloquear_concorrencia_notas()
+        invoices = list(shipment_memo.invoices.values('number', 'issuer_document', 'issuer_name'))
+        validar_duplicidade(invoices, shipment_memo)
         _validate_ready_to_send(
             shipment_memo
         )
@@ -1039,7 +1043,7 @@ def create_shipment_memo_revision(
         description=(
             "Nova revisão criada: "
             f"{new_memo.code} - Rev. "
-            f"{new_memo.revision}."
+            f"{new_memo.revision:02d}."
         ),
         metadata={
             "new_revision_id": new_memo.id,
@@ -1053,9 +1057,8 @@ def create_shipment_memo_revision(
         action=ShipmentMemoHistoryAction.REVISION_CREATED,
         actor=user,
         description=(
-            f"Rev. {new_memo.revision} criada a partir "
-            f"de {source.code} - Rev. "
-            f"{source.revision}."
+            f"Rev. {new_memo.revision:02d} criada a partir de {source.code}"
+            + (f" - Rev. {source.revision:02d}." if source.revision else ".")
         ),
         after_data=serialize_shipment_memo_state(
             new_memo

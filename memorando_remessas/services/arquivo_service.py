@@ -1,4 +1,5 @@
 from pathlib import Path
+import mimetypes
 
 from django.conf import settings
 from django.db import transaction
@@ -76,6 +77,7 @@ def add_shipment_memo_file(
     shipment_memo: ShipmentMemo,
     uploaded_file,
     user,
+    invoice=None,
 ) -> ShipmentMemoFile:
     shipment_memo = (
         ShipmentMemo.objects
@@ -83,7 +85,7 @@ def add_shipment_memo_file(
         .get(pk=shipment_memo.pk)
     )
 
-    if not shipment_memo.is_draft:
+    if not shipment_memo.is_draft and not (invoice is not None and shipment_memo.is_failed):
         raise serializers.ValidationError({
             "detail": (
                 "Arquivos somente podem ser adicionados "
@@ -91,9 +93,16 @@ def add_shipment_memo_file(
             )
         })
 
-    _validate_uploaded_file(
-        uploaded_file
-    )
+    if invoice is None:
+        _validate_uploaded_file(uploaded_file)
+    else:
+        # Mesmos formatos e limite do leitor de NF, sem ampliar o upload genérico.
+        if invoice.memo_id != shipment_memo.pk:
+            raise serializers.ValidationError({'detail': 'Nota não pertence ao memorando.'})
+        if (Path(uploaded_file.name).suffix.lower() not in {'.pdf', '.xml', '.jpg', '.jpeg', '.png', '.webp'}
+                or not 0 < uploaded_file.size <= 10 * 1024 * 1024
+                or len(Path(uploaded_file.name).name) > 255):
+            raise serializers.ValidationError({'detail': 'Arquivo da nota inválido. Envie XML, PDF, JPG, PNG ou WEBP de até 10 MB.'})
 
     current_file_count = (
         shipment_memo.files.count()
@@ -117,10 +126,11 @@ def add_shipment_memo_file(
 
     shipment_file = ShipmentMemoFile(
         shipment_memo=shipment_memo,
+        invoice=invoice,
         file=uploaded_file,
         original_name=original_name,
         content_type=(
-            getattr(
+            (mimetypes.guess_type(original_name)[0] or "application/octet-stream") if invoice is not None else getattr(
                 uploaded_file,
                 "content_type",
                 "",
@@ -157,6 +167,7 @@ def add_shipment_memo_file(
         if (
             shipment_file.file
             and shipment_file.file.name
+            and shipment_file.file._committed
         ):
             storage = shipment_file.file.storage
             file_name = shipment_file.file.name

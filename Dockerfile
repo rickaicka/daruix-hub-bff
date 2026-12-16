@@ -14,6 +14,7 @@ RUN apt-get update \
         tesseract-ocr \
         tesseract-ocr-por \
         tesseract-ocr-eng \
+        libzbar0 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.prod.txt /app/requirements.prod.txt

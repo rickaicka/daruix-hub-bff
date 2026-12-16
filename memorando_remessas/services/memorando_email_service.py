@@ -35,14 +35,15 @@ def _safe(value) -> str:
 
 
 def _build_subject(shipment_memo: ShipmentMemo) -> str:
-    return f"Memorando de Remessa {shipment_memo.code} - {shipment_memo.cost_center}"
+    revision = f" - Rev. {shipment_memo.revision:02d}" if shipment_memo.revision else ""
+    return f"Memorando de Remessa {shipment_memo.code}{revision} - {shipment_memo.cost_center}"
 
 
 def _build_text_body(shipment_memo: ShipmentMemo) -> str:
     lines = [
         f"Segue o Memorando de Remessa {shipment_memo.code}.",
         "",
-        f"Revisão: {shipment_memo.revision}",
+        *([f"Revisão: {shipment_memo.revision:02d}"] if shipment_memo.revision else []),
         f"Centro de custo: {shipment_memo.cost_center}",
         f"Obra: {shipment_memo.work_name}",
         f"Cliente: {shipment_memo.client_name}",
@@ -97,7 +98,7 @@ def _build_html_body(shipment_memo: ShipmentMemo) -> str:
 
     code = _safe(shipment_memo.code)
     cost_center = _safe(shipment_memo.cost_center)
-    revision = _safe(shipment_memo.revision)
+    revision = (f" <span style='color:#c2c8d0;'>&nbsp;|&nbsp;</span> Revisão {shipment_memo.revision:02d}" if shipment_memo.revision else "")
     subject = f"NOTAS FISCAIS &nbsp;·&nbsp; {cost_center}"
 
     return f"""<!doctype html>
@@ -130,7 +131,7 @@ def _build_html_body(shipment_memo: ShipmentMemo) -> str:
           Memorando de Remessa
         </h1>
         <div style='color:#687385;font-size:13px;line-height:20px;'>
-          {code} <span style='color:#c2c8d0;'>&nbsp;|&nbsp;</span> Revisão {revision}
+          {code}{revision}
         </div>
       </td></tr>
       <tr><td style='padding:8px 32px 26px;font-family:Arial,Helvetica,sans-serif;'>
@@ -293,7 +294,7 @@ def send_shipment_memo_email(*, shipment_memo: ShipmentMemo) -> None:
     _attach_inline_logo(email)
 
     email.attach(
-        filename=f"{shipment_memo.code}.pdf",
+        filename=f"{shipment_memo.code}{f'-R{shipment_memo.revision:02d}' if shipment_memo.revision else ''}.pdf",
         content=pdf_content,
         mimetype="application/pdf",
     )

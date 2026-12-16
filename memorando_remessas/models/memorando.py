@@ -40,7 +40,7 @@ class ShipmentMemo(models.Model):
     )
 
     revision = models.PositiveSmallIntegerField(
-        default=1,
+        default=0,
         db_column="revisao",
         verbose_name="Revisão",
     )
@@ -292,8 +292,8 @@ class ShipmentMemo(models.Model):
         ]
         constraints = [
             models.CheckConstraint(
-                condition=models.Q(revision__gte=1),
-                name="memo_revision_gte_1",
+                condition=models.Q(revision__gte=0),
+                name="memo_revision_gte_0",
             ),
             models.UniqueConstraint(
                 fields=[
@@ -310,7 +310,7 @@ class ShipmentMemo(models.Model):
     def __str__(self):
         if self.code:
             identification = (
-                f"{self.code} - Rev. {self.revision}"
+                f"{self.code} - Rev. {self.revision:02d}" if self.revision else self.code
             )
         else:
             identification = (
@@ -418,10 +418,10 @@ class ShipmentMemo(models.Model):
                 "Um memorando não pode ser uma revisão dele mesmo."
             )
 
-        if self.revised_from_id and self.revision <= 1:
+        if self.revised_from_id and self.revision < 1:
             errors["revision"] = (
                 "Uma revisão originada de outro memorando "
-                "deve possuir número maior que 1."
+                "deve possuir número maior que zero."
             )
 
         if self.status == ShipmentMemoStatus.SENT:

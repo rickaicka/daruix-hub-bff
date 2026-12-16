@@ -15,3 +15,6 @@ htmlcov
 media
 staticfiles
 tests
+# Arquivos de backup / pacotes locais não fazem parte da imagem.
+*.zip
+**/*.zip

@@ -1,4 +1,5 @@
 import re
+import json
 
 from django.http import HttpResponse
 from django.db import transaction
@@ -24,10 +25,14 @@ from rest_framework.filters import (
 )
 from rest_framework.parsers import (
     FormParser,
+    JSONParser,
     MultiPartParser,
 )
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.exceptions import ValidationError
+from memorando_remessas.services.nota_fiscal_duplicidade import (localizar_duplicidade, bloquear_concorrencia_notas, validar_duplicidade)
+from memorando_remessas.services.arquivo_service import add_shipment_memo_file
 from rest_framework.viewsets import ModelViewSet
 
 from memorando_remessas.filters import ShipmentMemoFilter
@@ -294,61 +299,130 @@ class ShipmentMemoViewSet(ModelViewSet):
     @staticmethod
     def _completar_emitente(data):
         from quotation_maps.models import Supplier
+        from memorando_remessas.services.nota_fiscal_fornecedor import enrich_supplier, supplier_candidates
 
-        doc = re.sub(r'[./\s-]', '', data.get('issuer_document') or '').upper()
-        if not re.fullmatch(r'[A-Z0-9]{12}\d{2}', doc):
+        if not (data.get('issuer_document') or data.get('issuer_name')):
             return
-        masked = f'{doc[:2]}.{doc[2:5]}.{doc[5:8]}/{doc[8:12]}-{doc[12:]}'
-        matches = list(Supplier.objects.filter(active=True, document__in=(doc, masked))
-                       .exclude(name='').values_list('name', 'trade_name')[:2])
-        if len(matches) == 1:
-            name, trade = matches[0]
-            if name.strip():
-                data['issuer_name'] = name.strip()
-            if trade and trade.strip() and not data.get('trade_name'):
-                data['trade_name'] = trade.strip()
+        rows = supplier_candidates(data, Supplier.objects.filter(active=True).exclude(name=''))
+        enrich_supplier(data, rows)
 
     @action(detail=False, methods=['post'], url_path='ler-nota', parser_classes=[MultiPartParser])
     def read_invoice_file(self, request):
         upload = request.FILES.get('file')
         if upload is None or upload.size > 10 * 1024 * 1024:
             return Response({'detail':'Arquivo obrigatório, máximo 10 MB.'}, status=400)
+        if request.data.get('mode') == 'advanced':
+            from memorando_remessas.services.nota_fiscal_avancada import AdvancedBusy, parse_current, read_advanced
+            try:
+                if request.data.get('memo_id'):
+                    try:
+                        memo = ShipmentMemo.objects.get(pk=int(request.data['memo_id']))
+                    except (ValueError, ShipmentMemo.DoesNotExist):
+                        return Response({'detail': 'Memorando inválido.'}, status=400)
+                    self.check_object_permissions(request, memo)
+                current = parse_current(request.data.get('current', ''))
+                return Response(read_advanced(upload, current, enrich=self._completar_emitente))
+            except ValueError as exc:
+                return Response({'detail': str(exc)}, status=400)
+            except AdvancedBusy as exc:
+                return Response({'detail': str(exc)}, status=429)
+            except RuntimeError as exc:
+                return Response({'detail': str(exc)}, status=503)
         try:
-            data = read_invoice(upload)
+            data = read_invoice(upload, enrich=self._completar_emitente, cache_scope=request.user.pk)
             if not documento_valido(data.get('issuer_document')):
                 data.setdefault('warnings', []).append('CPF/CNPJ inválido. Revise o documento do emitente antes de salvar.')
-            elif data.get('source') == 'OCR':
-                self._completar_emitente(data)
+            memo = None
+            if request.data.get('memo_id'):
+                try:
+                    memo = ShipmentMemo.objects.get(pk=int(request.data['memo_id']))
+                except (ValueError, ShipmentMemo.DoesNotExist):
+                    return Response({'detail': 'Memorando inválido.'}, status=400)
+                self.check_object_permissions(request, memo)
+            conflict = localizar_duplicidade([data], memo, require_identity=False)
+            if conflict:
+                return Response(conflict, status=409)
             return Response(data)
         except (ValueError, ET.ParseError) as exc:
             return Response({'detail':str(exc)}, status=400)
         except RuntimeError as exc:
             return Response({'detail':str(exc)}, status=503)
 
-    @action(detail=True, methods=['get', 'put'], url_path='notas')
+    @action(detail=True, methods=['get', 'put'], url_path='notas', parser_classes=[JSONParser, MultiPartParser, FormParser])
     def invoice_items(self, request, pk=None):
         memo = self.get_object()
         if request.method == 'GET':
             return Response(InvoiceSerializer(memo.invoices.all(), many=True).data)
-        if memo.status not in ('RASCUNHO', 'FALHA_ENVIO'):
-            return Response({'detail':'Somente rascunhos podem ter notas alteradas.'}, status=409)
-        serializer = InvoiceBatchSerializer(data=request.data)
+
+        payload = request.data
+        if (request.content_type or '').startswith('multipart/'):
+            try:
+                payload = {'invoices': json.loads(request.data.get('invoices', ''))}
+            except (ValueError, TypeError):
+                raise ValidationError({'detail': 'Lista de notas inválida.'})
+        serializer = InvoiceBatchSerializer(data=payload)
         serializer.is_valid(raise_exception=True)
-        with transaction.atomic():
-            memo.invoices.all().delete()
-            for item in serializer.validated_data['invoices']:
-                ShipmentMemoInvoice.objects.create(memo=memo, **item)
-        return Response(InvoiceSerializer(memo.invoices.all(), many=True).data)
+        items = serializer.validated_data['invoices']
+        allowed_files = {f'invoice_file_{i}' for i in range(len(items))}
+        if any(key not in allowed_files or len(request.FILES.getlist(key)) != 1 for key in request.FILES):
+            raise ValidationError({'detail': 'Arquivo sem nota correspondente ou duplicado na requisição.'})
+
+        uploaded_files = []
+        try:
+            with transaction.atomic():
+                memo = ShipmentMemo.objects.select_for_update().get(pk=memo.pk)
+                if memo.status not in ('RASCUNHO', 'FALHA_ENVIO'):
+                    return Response({'detail': 'Somente rascunhos ou memorandos com falha no envio podem ter notas alteradas.'}, status=409)
+                bloquear_concorrencia_notas()
+                validar_duplicidade(items, memo)
+                existing = {note.pk: note for note in memo.invoices.all()}
+                ids = [item['id'] for item in items if 'id' in item]
+                if len(ids) != len(set(ids)) or any(pk not in existing for pk in ids):
+                    raise ValidationError({'detail': 'Identificador de nota inválido ou repetido.'})
+                memo.invoices.exclude(pk__in=ids).delete()
+                for index, item in enumerate(items):
+                    values = dict(item)
+                    invoice_id = values.pop('id', None)
+                    invoice = existing.get(invoice_id)
+                    if invoice is None:
+                        invoice = ShipmentMemoInvoice.objects.create(memo=memo, **values)
+                    else:
+                        for field, value in values.items():
+                            setattr(invoice, field, value)
+                        invoice.save()
+                    upload = request.FILES.get(f'invoice_file_{index}')
+                    if upload is not None:
+                        memo.files.filter(invoice=invoice).delete()
+                        attachment = add_shipment_memo_file(shipment_memo=memo, uploaded_file=upload, user=request.user, invoice=invoice)
+                        uploaded_files.append((attachment.file.storage, attachment.file.name))
+                # Consultar novamente para evitar cache da relação reversa após substituir arquivo.
+                response = InvoiceSerializer(list(memo.invoices.select_related('original_attachment').all()), many=True).data
+            return Response(response)
+        except Exception:
+            # O banco volta atrás; storage não é transacional.
+            from memorando_remessas.models import ShipmentMemoFile
+            for storage, name in uploaded_files:
+                # Se uma callback de commit falhar, não apagar um arquivo já vinculado.
+                if not ShipmentMemoFile.objects.filter(file=name).exists():
+                    storage.delete(name)
+            raise
 
     @action(detail=False, methods=['get'], url_path='fornecedores')
     def active_suppliers(self, request):
         from django.db.models import Q
         from quotation_maps.models import Supplier
 
-        term = request.query_params.get('search', '').strip()
-        matches = Supplier.objects.filter(active=True).exclude(name='').filter(
-            Q(name__icontains=term) | Q(trade_name__icontains=term)
-        )
+        term = request.query_params.get('search', '').strip()[:150]
+        doc = re.sub(r'[./\s-]', '', term).upper()
+        query = Q(name__icontains=term) | Q(trade_name__icontains=term)
+        from django.db import connection
+        if connection.vendor == 'postgresql' and re.fullmatch(r'(?:[A-Z0-9]{12}\d{2}|\d{11})', doc):
+            from django.db.models import F, Func, Value, TextField
+            from django.db.models.functions import Upper
+            expression = Func(Upper(F('document')), Value(r'[./\s-]'), Value(''), Value('g'), function='REGEXP_REPLACE', output_field=TextField())
+            matches = Supplier.objects.filter(active=True).exclude(name='').annotate(invoice_doc=expression).filter(query | Q(invoice_doc=doc))
+        else:
+            matches = Supplier.objects.filter(active=True).exclude(name='').filter(query)
         if request.query_params.get('detalhes') == '1':
             rows = matches.order_by('name', 'id').values('id', 'name', 'trade_name', 'document')[:8]
             return Response({'suppliers': list(rows)})
@@ -379,7 +453,8 @@ class ShipmentMemoViewSet(ModelViewSet):
                     image = base64.b64encode(output.getvalue()).decode('ascii')
             return Response({'image': image, 'pages': total})
         response = HttpResponse(content, content_type='application/pdf')
-        response['Content-Disposition'] = f'inline; filename="{memo.code or "memorando"}.pdf"'
+        filename = (memo.code or "memorando") + (f"-R{memo.revision:02d}" if memo.revision else "")
+        response['Content-Disposition'] = f'inline; filename="{filename}.pdf"'
         return response
 
     def perform_destroy(self, instance):
