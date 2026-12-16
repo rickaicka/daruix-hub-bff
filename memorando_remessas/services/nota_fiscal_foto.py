@@ -122,6 +122,74 @@ def _issuer_names(text, number=None):
     return names
 
 
+def recover_danfe_issuer_spelling(result):
+    """Reutiliza nome legível do cabeçalho sem inferir nova identidade fiscal.
+
+    Somente corrige posições de caracteres anômalos. O restante do nome
+    deve coincidir, e o mesmo cabeçalho deve conter o CNPJ da chave válida.
+    Não faz novas passagens OCR nem consulta externa.
+    """
+    from .documento_emitente import documento_valido, normalizar_documento
+    from .nota_fiscal_codigo import keys_from_text
+
+    if result.get('source') != 'OCR':
+        return result
+    old = result.get('issuer_name') or ''
+    noise = '[]{}|<>�'
+    count = sum(c in noise for c in old)
+    if not 1 <= count <= 3:
+        return result
+    key = fiscal_key_fields(result.get('access_key') or '')
+    if not key or len(key['access_key']) != 44 or key['access_key'][20:22] != '55':
+        return result
+    doc = normalizar_documento(result.get('issuer_document'))
+    if not doc or not documento_valido(doc) or doc != key['issuer_document']:
+        return result
+    if str(result.get('number') or '').lstrip('0') != key['number']:
+        return result
+    raw = result.get('raw_text') or ''
+    keys = printed_keys(raw) | keys_from_text(raw)
+    if keys - {key['access_key']} or any('mais de uma chave fiscal' in w.lower() for w in result.get('warnings', [])):
+        return result
+    # Aceita só uma letra ausente/trocada por ruído, ou um ruído a mais.
+    # Não expande abreviações nem troca letras/dígitos previamente lidos.
+    pattern = ''.join('[A-Z]?' if c in noise else re.escape(c)
+                      for c in _normalize(old) if c.isalnum() or c in noise)
+    # CNPJ com pontuação ou 14 dígitos isolados junto ao rótulo CNPJ.
+    # Não contar os dígitos embutidos na própria chave de acesso como
+    # segunda evidência de identidade.
+    formatted_doc = (r'(?<!\d)' + doc[:2] + r'\s*\.\s*' + doc[2:5] + r'\s*\.\s*'
+                     + doc[5:8] + r'\s*/\s*' + doc[8:12] + r'\s*-\s*' + doc[12:] + r'(?!\d)')
+    bare_doc = r'(?<!\d)' + doc + r'(?!\d)'
+    candidates = {}
+    for reading in re.split(r'(?m)^--- OCR alternativo ---[ \t]*$', raw):
+        # Não tratar recortes de total/data como se fossem o emitente.
+        reading = re.split(r'(?m)^--- OCR[^\n]*---[ \t]*$', reading, maxsplit=1)[0]
+        head = re.split(r'\bDESTINAT[ÁA]RIO\b|\bREMETENTE\b|\bTOMADOR\b|'
+                        r'\bTRANSPORTADOR\b|\bC[ÁA]LCULO\s+DO\s+IMPOSTO\b|\bDADOS DOS PRODUTOS\b',
+                        reading, maxsplit=1, flags=re.I)[0]
+        has_doc = bool(re.search(formatted_doc, head))
+        if not has_doc:
+            lines = head.splitlines()
+            has_doc = any(re.search(bare_doc, line) and (
+                'CNPJ' in _normalize(line) or (i > 0 and 'CNPJ' in _normalize(lines[i-1])))
+                for i, line in enumerate(lines))
+        if not has_doc:
+            continue
+        for name in _issuer_names(head, key['number']):
+            if any(c in noise for c in name):
+                continue
+            normalized = ''.join(c for c in _normalize(name) if c.isalnum())
+            if re.fullmatch(pattern, normalized):
+                candidates.setdefault(normalized, set()).add(name)
+    if len(candidates) == 1:
+        result['issuer_name'] = sorted(next(iter(candidates.values())))[0]
+        warnings = result.setdefault('warnings', [])
+        warnings[:] = [w for w in warnings if not w.startswith('Razão social contém caracteres de OCR duvidosos')]
+        warnings.append('Razão social: grafia recuperada no cabeçalho com CNPJ correspondente à chave. Confira antes de salvar.')
+    return result
+
+
 def _distance(a, b):
     row = list(range(len(b) + 1))
     for i, x in enumerate(a, 1):

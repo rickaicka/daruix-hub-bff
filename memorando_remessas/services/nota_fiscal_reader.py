@@ -1724,6 +1724,11 @@ def read_invoice(upload, *, enrich=None, cache_scope=None):
             rt.cache_put(conventional_key, result)
     t1 = time.monotonic()
     if enrich and result.get('source') == 'OCR': enrich(result)
+    # O cadastro tem prioridade. Antes de pedir à IA para corrigir grafia,
+    # reutilize o texto de cabeçalho que já contém a identidade confirmada.
+    from memorando_remessas.services.nota_fiscal_foto import recover_danfe_issuer_spelling
+    # O CNPJ já conferido não muda nesta correção; não repetir consulta cadastral.
+    recover_danfe_issuer_spelling(result)
     identity_before_ai = (result.get('issuer_document'), result.get('issuer_name'))
     t2 = time.monotonic()
     ai_key = ('ai', key) if key is not None else None
