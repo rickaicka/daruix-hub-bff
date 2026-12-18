@@ -396,3 +396,5 @@ ORDERS_LEGACY_API_URL = os.environ.get("ORDERS_LEGACY_API_URL", "")
 
 # PCs administrativos adicionais, confirmados pelo operador, separados por virgula.
 PAYMENT_ORDER_ADMIN_PCS = config_list("PAYMENT_ORDER_ADMIN_PCS")
+# Deliberate opt-in for isolated testing; does not redirect existing endpoints.
+PAYMENT_ORDER_CENTRAL_READ_ENABLED = config("PAYMENT_ORDER_CENTRAL_READ_ENABLED", default=False, cast=bool)

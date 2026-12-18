@@ -5,11 +5,14 @@ from .legacy_reconciliation import LegacyReconciliationView
 from .legacy_responsibility import LegacyOCResponsibilityView
 from .legacy_balance import LegacyInvoiceBalanceView
 from .consolidation_views import ConsolidatedOrdersView
+from .central_ledger_views import CentralOrdersView, CentralOrderDetailView
 from .payment_configuration import PayerSuggestionView, PayerDefaultsView, OCResponsibilityView
 
 router = SimpleRouter()
 router.register('', PaymentOrderViewSet, basename='payment-order')
-urlpatterns = [path('consolidated/', ConsolidatedOrdersView.as_view()),
+urlpatterns = [path('central/', CentralOrdersView.as_view()),
+               path('central/<int:codconta>/', CentralOrderDetailView.as_view()),
+               path('consolidated/', ConsolidatedOrdersView.as_view()),
                path('legacy-reconciliation/', LegacyReconciliationView.as_view()),
                path('legacy-oc-responsibility/', LegacyOCResponsibilityView.as_view()),
                path('legacy-invoice-balance/', LegacyInvoiceBalanceView.as_view()),
