@@ -84,7 +84,30 @@ class PaymentConfigurationTests(TestCase):
         self.assertEqual(self.client.get(self.resp_url).data['responsibility'], 'DARUIX')
 
     def test_seed_is_read_only_by_default(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
         out = StringIO()
-        call_command('import_payer_defaults', stdout=out)
+
+        with TemporaryDirectory() as temp:
+            fixture = Path(temp) / 'payer_defaults.json'
+            fixture.write_text(
+                json.dumps({
+                    'pc': {
+                        self.proposal.code: self.payer1.name
+                    },
+                    'client': {}
+                }),
+                encoding='utf-8'
+            )
+
+            call_command(
+                'import_payer_defaults',
+                file=fixture,
+                stdout=out
+            )
+
+        self.assertIn('Novas: 1', out.getvalue())
         self.assertIn('Simulação', out.getvalue())
         self.assertFalse(PaymentPayerDefault.objects.exists())

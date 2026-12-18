@@ -53,7 +53,7 @@ def cache_key(upload, scope):
     try:
         data = upload.read(10*1024*1024+1)
         if len(data)>10*1024*1024: return None
-        return (str(scope), upload.name.rsplit('.',1)[-1].lower(), sha256(data).hexdigest(), os.getenv('INVOICE_OLLAMA_MODEL','qwen3-vl:2b-instruct'), os.getenv('INVOICE_OCR_BUDGET','24'), os.getenv('INVOICE_OCR_PASS_TIMEOUT','10'), os.getenv('INVOICE_OLLAMA_TEXT_FIRST','0'), os.getenv('INVOICE_OLLAMA_VISION_ENABLED','1'), os.getenv('INVOICE_OLLAMA_IMAGE_SIZE','1280'), os.getenv('INVOICE_OLLAMA_CONTEXT','6144'), 'focused-v4-rental')
+        return (str(scope), upload.name.rsplit('.',1)[-1].lower(), sha256(data).hexdigest(), os.getenv('INVOICE_OLLAMA_MODEL','qwen3-vl:2b-instruct'), os.getenv('INVOICE_OCR_BUDGET','24'), os.getenv('INVOICE_OCR_PASS_TIMEOUT','10'), os.getenv('INVOICE_OLLAMA_TEXT_FIRST','0'), os.getenv('INVOICE_OLLAMA_VISION_ENABLED','1'), os.getenv('INVOICE_OLLAMA_IMAGE_SIZE','1280'), os.getenv('INVOICE_OLLAMA_CONTEXT','6144'), 'focused-v7-danfe-grafia')
     finally: upload.seek(0)
 
 def cache_get(key):

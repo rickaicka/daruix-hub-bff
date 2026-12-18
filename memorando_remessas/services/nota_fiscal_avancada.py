@@ -39,6 +39,8 @@ def parse_current(raw):
         if value is not None and (not isinstance(value, str) or len(value) > (1000 if field == 'description' else 255)):
             raise ValueError('Campo da nota inválido.')
         result[field] = (value or '').strip()
+    if result['total_value'] in ('0', '0.00', '0,00'):
+        result['total_value'] = ''
     return result
 
 

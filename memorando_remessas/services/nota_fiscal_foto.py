@@ -26,7 +26,7 @@ def printed_keys(text):
     keys = set()
     for i, line in enumerate(lines):
         # O rótulo precisa existir, mas o sufixo NF-E pode sofrer erro do OCR.
-        label = re.search(r'\bCHAVE\s+DE\s+A[CG]ESSO\b', line)
+        label = re.search(r'\bCHAVE\s+DE\s+A(?:[CG]ESSO|COSSO)\b', line)
         if not label:
             continue
         tail = line[label.end():]
@@ -110,7 +110,84 @@ def _issuer_names(text, number=None):
         m = re.fullmatch(r'([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ .&\-]{3,90}\s+(?:LTDA\.?|EIRELI|S/A|S\.A\.))', line, re.I)
         if m and not re.search(r'RECEBEMOS|DESTINATARIO|TOMADOR|FATURA|RAZAO SOCIAL|RECEBEDOR', _normalize(m[1])):
             names.add(m[1].rstrip('.').strip())
+    # Cabeçalho DANFE em duas colunas: a razão social pode continuar na
+    # linha seguinte, enquanto o OCR intercala o título da coluna direita.
+    for match in re.finditer(
+            r'(?im)^\s*([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ .&-]{3,90})[ \t]+DANFE[ \t]*$'
+            r'\n[ \t]*([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ .&-]{2,90}\b(?:LTDA\.?|EIRELI|S/A|S\.A\.)(?:[ \t]+ME)?)[ \t]+DOCUMENTO[ \t]+AUXILIAR\b',
+            head):
+        name = (match[1].strip() + ' ' + match[2].strip()).rstrip('.')
+        if not re.search(r'RECEBEMOS|DESTINATARIO|TOMADOR|FATURA|RAZAO SOCIAL|RECEBEDOR', _normalize(name)):
+            names.add(name)
     return names
+
+
+def recover_danfe_issuer_spelling(result):
+    """Reutiliza nome legível do cabeçalho sem inferir nova identidade fiscal.
+
+    Somente corrige posições de caracteres anômalos. O restante do nome
+    deve coincidir, e o mesmo cabeçalho deve conter o CNPJ da chave válida.
+    Não faz novas passagens OCR nem consulta externa.
+    """
+    from .documento_emitente import documento_valido, normalizar_documento
+    from .nota_fiscal_codigo import keys_from_text
+
+    if result.get('source') != 'OCR':
+        return result
+    old = result.get('issuer_name') or ''
+    noise = '[]{}|<>�'
+    count = sum(c in noise for c in old)
+    if not 1 <= count <= 3:
+        return result
+    key = fiscal_key_fields(result.get('access_key') or '')
+    if not key or len(key['access_key']) != 44 or key['access_key'][20:22] != '55':
+        return result
+    doc = normalizar_documento(result.get('issuer_document'))
+    if not doc or not documento_valido(doc) or doc != key['issuer_document']:
+        return result
+    if str(result.get('number') or '').lstrip('0') != key['number']:
+        return result
+    raw = result.get('raw_text') or ''
+    keys = printed_keys(raw) | keys_from_text(raw)
+    if keys - {key['access_key']} or any('mais de uma chave fiscal' in w.lower() for w in result.get('warnings', [])):
+        return result
+    # Aceita só uma letra ausente/trocada por ruído, ou um ruído a mais.
+    # Não expande abreviações nem troca letras/dígitos previamente lidos.
+    pattern = ''.join('[A-Z]?' if c in noise else re.escape(c)
+                      for c in _normalize(old) if c.isalnum() or c in noise)
+    # CNPJ com pontuação ou 14 dígitos isolados junto ao rótulo CNPJ.
+    # Não contar os dígitos embutidos na própria chave de acesso como
+    # segunda evidência de identidade.
+    formatted_doc = (r'(?<!\d)' + doc[:2] + r'\s*\.\s*' + doc[2:5] + r'\s*\.\s*'
+                     + doc[5:8] + r'\s*/\s*' + doc[8:12] + r'\s*-\s*' + doc[12:] + r'(?!\d)')
+    bare_doc = r'(?<!\d)' + doc + r'(?!\d)'
+    candidates = {}
+    for reading in re.split(r'(?m)^--- OCR alternativo ---[ \t]*$', raw):
+        # Não tratar recortes de total/data como se fossem o emitente.
+        reading = re.split(r'(?m)^--- OCR[^\n]*---[ \t]*$', reading, maxsplit=1)[0]
+        head = re.split(r'\bDESTINAT[ÁA]RIO\b|\bREMETENTE\b|\bTOMADOR\b|'
+                        r'\bTRANSPORTADOR\b|\bC[ÁA]LCULO\s+DO\s+IMPOSTO\b|\bDADOS DOS PRODUTOS\b',
+                        reading, maxsplit=1, flags=re.I)[0]
+        has_doc = bool(re.search(formatted_doc, head))
+        if not has_doc:
+            lines = head.splitlines()
+            has_doc = any(re.search(bare_doc, line) and (
+                'CNPJ' in _normalize(line) or (i > 0 and 'CNPJ' in _normalize(lines[i-1])))
+                for i, line in enumerate(lines))
+        if not has_doc:
+            continue
+        for name in _issuer_names(head, key['number']):
+            if any(c in noise for c in name):
+                continue
+            normalized = ''.join(c for c in _normalize(name) if c.isalnum())
+            if re.fullmatch(pattern, normalized):
+                candidates.setdefault(normalized, set()).add(name)
+    if len(candidates) == 1:
+        result['issuer_name'] = sorted(next(iter(candidates.values())))[0]
+        warnings = result.setdefault('warnings', [])
+        warnings[:] = [w for w in warnings if not w.startswith('Razão social contém caracteres de OCR duvidosos')]
+        warnings.append('Razão social: grafia recuperada no cabeçalho com CNPJ correspondente à chave. Confira antes de salvar.')
+    return result
 
 
 def _distance(a, b):
@@ -138,7 +215,7 @@ def _danfe_total_digits(text):
         if not suffix or _distance(suffix[1], 'VALOR') > 3:
             continue
         row = next((x.strip(' |') for x in lines[i+1:i+3] if x.strip(' |')), '')
-        if not re.fullmatch(r'[0-9.,| \t]+', row):
+        if not re.fullmatch(r'[0-9.,|()\[\] \t]+', row):
             continue
         tokens = re.findall(r'\d+(?:[.,]\d+)*', row)
         if not tokens:
@@ -203,7 +280,7 @@ def _danfe_total_values(text):
         else:
             row = next((x.strip(' |') for x in lines[i+1:i+3] if x.strip(' |')), '')
             if prefix:
-                if not re.fullmatch(r'[0-9.,| \t]+', row):
+                if not re.fullmatch(r'[0-9.,|()\[\] \t]+', row):
                     continue
                 tokens = re.findall(r'\d+(?:[.,]\d+)*', row)
                 if len(tokens) < 2 or not re.fullmatch(money, tokens[-1]):
@@ -257,8 +334,12 @@ def supplement_danfe(ocr, result, fields):
             if d:
                 result['issue_date'] = d
                 break
-    if result.get('total_value') in (None, ''):
+    if result.get('total_value') in (None, '', '0.00', '0'):
         readings = []
+        direct = _danfe_total_values(raw)
+        if len(direct) == 1:
+            result['total_value'] = next(iter(direct))
+            return result
         # Process total before more broad fallback crops; total must carry its own label.
         for box in ((.77, .448, .96, .48), (.77, .445, .95, .485), (.65, .43, .96, .49), (.65, .30, .99, .45)):
             readings.append(ocr.region(box, scale=5, psm=6, lang='por'))
@@ -310,7 +391,7 @@ pela quantidade de dígitos. Um número não confirmado fica para digitação.
             # Uma única leitura do canhoto pode trocar letras do fornecedor.
             # Exiba como sugestão, sem preencher automaticamente o campo.
             result.setdefault('warnings', []).append(f'Possível locador no canhoto: {name}. Confira no cabeçalho antes de preencher.')
-    if result.get('total_value') in (None, ''):
+    if result.get('total_value') in (None, '', '0.00', '0'):
         # Valor por extenso é uma fonte independente do número da fatura.
         amount = _rental_written_amount(raw)
         if amount is None:
@@ -363,7 +444,7 @@ def danfe_amount_evidence(text):
             last = match[1]
         else:
             row = next((v.strip(' |') for v in lines[i+1:i+3] if v.strip(' |')), '')
-            if not re.fullmatch(r'[0-9.,| \t]+', row):
+            if not re.fullmatch(r'[0-9.,|()\[\] \t]+', row):
                 continue
             if prefix:
                 # Only a numeric row with multiple actual cells is useful.
