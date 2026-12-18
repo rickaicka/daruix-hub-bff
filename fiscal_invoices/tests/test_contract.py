@@ -1,7 +1,7 @@
 from copy import deepcopy
 from unittest import TestCase
 
-from .contract import NF_FIELDS, OC_FIELDS, validate_page
+from ..contract import NF_FIELDS, OC_FIELDS, validate_page
 
 
 def example_page():

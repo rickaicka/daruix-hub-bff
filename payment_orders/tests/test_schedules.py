@@ -1,7 +1,7 @@
 from datetime import date
 from decimal import Decimal
 from unittest import TestCase
-from .schedules import plan_schedule, ScheduleError
+from ..schedules import plan_schedule, ScheduleError
 
 
 class ScheduleTests(TestCase):

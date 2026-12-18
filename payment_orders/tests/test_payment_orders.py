@@ -7,7 +7,7 @@ from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 from accounts.models import User, UserGroup
 from commercial.models import Party, Proposal
-from .models import Payer, PaymentOrder, PaymentOrderEvent, Beneficiary, BankAccount, CostCenter
+from ..models import Payer, PaymentOrder, PaymentOrderEvent, Beneficiary, BankAccount, CostCenter
 
 
 @override_settings(PAYMENT_ORDER_ADMIN_PCS=['AD00001', 'PC25018'], ALLOWED_HOSTS=['testserver'])

@@ -8,7 +8,7 @@ from django.db.models.deletion import ProtectedError
 from django.test import TestCase
 
 from payment_orders.models import Payer, PaymentOrder
-from .models import FiscalInvoice, PaymentInvoiceAllocation
+from ..models import FiscalInvoice, PaymentInvoiceAllocation
 
 
 class PaymentAllocationTests(TestCase):

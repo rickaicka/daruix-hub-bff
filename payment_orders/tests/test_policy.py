@@ -2,7 +2,7 @@ from itertools import product
 from types import SimpleNamespace as NS
 from unittest import TestCase
 from unittest.mock import patch
-from . import policy as p
+from .. import policy as p
 
 
 class PolicyTests(TestCase):

@@ -7,8 +7,8 @@ from rest_framework.test import APIClient
 from accounts.models import User, UserGroup
 from fiscal_invoices.models import PaymentInvoiceAllocation
 from integrations.legacy_bridge.client import LegacyBridgeHttpError
-from .legacy_responsibility import fingerprint
-from .models import LegacyInvoiceBalanceConfirmation, LegacyOCResponsibilityConfirmation, PaymentOrder, Payer
+from ..legacy_responsibility import fingerprint
+from ..models import LegacyInvoiceBalanceConfirmation, LegacyOCResponsibilityConfirmation, PaymentOrder, Payer
 from .test_legacy_reconciliation import review_page
 
 

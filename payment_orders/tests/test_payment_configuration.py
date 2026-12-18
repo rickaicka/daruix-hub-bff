@@ -5,7 +5,7 @@ from rest_framework.test import APIClient
 from accounts.models import User, UserGroup
 from commercial.models import Party, Proposal
 from quotation_maps.models import Supplier, PurchaseOrder
-from .models import Payer, PaymentPayerDefault, PurchaseOrderPaymentResponsibility, PaymentOrder
+from ..models import Payer, PaymentPayerDefault, PurchaseOrderPaymentResponsibility, PaymentOrder
 from decimal import Decimal
 
 

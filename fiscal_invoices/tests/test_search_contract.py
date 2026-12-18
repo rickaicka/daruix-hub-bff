@@ -1,8 +1,8 @@
 from decimal import Decimal
 from unittest import TestCase
 
-from .contract import NF_FIELDS
-from .search_contract import validate_search
+from ..contract import NF_FIELDS
+from ..search_contract import validate_search
 
 
 def sample():

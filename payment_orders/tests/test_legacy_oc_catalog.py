@@ -3,8 +3,8 @@ from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 from accounts.models import User, UserGroup
 from commercial.models import Party, Proposal
-from .models import Payer, PaymentOrder
-from .legacy_oc_catalog import LegacyOCCatalogUnavailable, list_legacy_purchase_orders
+from ..models import Payer, PaymentOrder
+from ..legacy_oc_catalog import LegacyOCCatalogUnavailable, list_legacy_purchase_orders
 
 
 @override_settings(PAYMENT_ORDER_ADMIN_PCS=['PC25018'], ALLOWED_HOSTS=['testserver'])

@@ -11,7 +11,7 @@ from accounts.models import User, UserGroup
 from commercial.models import Party, Proposal
 from fiscal_invoices.models import FiscalInvoice, PaymentInvoiceAllocation
 from quotation_maps.models import Supplier, PurchaseOrder
-from .models import (Payer, PaymentOrder, PaymentOrderEvent, FiscalPaymentBatch,
+from ..models import (Payer, PaymentOrder, PaymentOrderEvent, FiscalPaymentBatch,
                      PurchaseOrderPaymentResponsibility, PaymentCalendarDay)
 
 

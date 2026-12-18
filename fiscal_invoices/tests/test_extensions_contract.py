@@ -1,7 +1,7 @@
 from datetime import date
 from unittest import TestCase
 
-from .extensions_contract import validate_historical, validate_rates
+from ..extensions_contract import validate_historical, validate_rates
 from .test_contract import example_page
 
 

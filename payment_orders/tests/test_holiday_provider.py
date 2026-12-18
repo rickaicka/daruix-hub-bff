@@ -4,7 +4,7 @@ import json
 from unittest import TestCase
 from unittest.mock import patch, MagicMock
 
-from .holiday_provider import (HolidayProviderError, easter, required_dates,
+from ..holiday_provider import (HolidayProviderError, easter, required_dates,
                                parse_holidays, fetch_holidays)
 
 

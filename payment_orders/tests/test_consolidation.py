@@ -5,8 +5,8 @@ from rest_framework.test import APIClient
 
 from accounts.models import User, UserGroup
 from integrations.legacy_bridge.client import LegacyBridgeHttpError
-from .consolidation import ConsolidationError, LEGACY_FIELDS, sync_payment_orders
-from .models import ConsolidatedPaymentOrder, PaymentConsolidationRun, PaymentOrder, Payer
+from ..consolidation import ConsolidationError, LEGACY_FIELDS, sync_payment_orders
+from ..models import ConsolidatedPaymentOrder, PaymentConsolidationRun, PaymentOrder, Payer
 
 
 def row(identifier=1, pc='PC25017', kind='comum', status='Em Aberto'):

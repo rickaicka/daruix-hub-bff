@@ -5,9 +5,9 @@ from unittest.mock import patch
 from django.test import SimpleTestCase, override_settings
 from rest_framework.test import APIClient
 
-from fiscal_invoices.test_contract import example_page
+from fiscal_invoices.tests.test_contract import example_page
 from integrations.legacy_bridge.client import LegacyBridgeHttpError
-from .legacy_reconciliation import classify_invoice, responsibility_hint
+from ..legacy_reconciliation import classify_invoice, responsibility_hint
 
 
 def review_page():

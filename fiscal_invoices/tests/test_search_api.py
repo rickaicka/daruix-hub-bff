@@ -5,7 +5,7 @@ from django.contrib.auth import get_user_model
 from django.test import SimpleTestCase, TestCase, override_settings
 from rest_framework.test import APIClient
 
-from .models import FiscalInvoice
+from ..models import FiscalInvoice
 from .test_search_contract import sample
 
 URL = '/api/fiscal-invoices/search/'

@@ -9,7 +9,7 @@ from rest_framework.test import APIClient
 from commercial.models import Party, Proposal
 from quotation_maps.models import Supplier, PurchaseOrder
 from integrations.legacy_bridge.client import LegacyBridgeHttpError
-from .models import FiscalInvoice as FI, FiscalInvoiceEvent
+from ..models import FiscalInvoice as FI, FiscalInvoiceEvent
 from .test_contract import example_page
 
 

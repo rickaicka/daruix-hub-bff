@@ -8,7 +8,7 @@ from accounts.models import User, UserGroup
 from commercial.models import Party, Proposal
 from payment_orders.models import Payer, PaymentOrder, PaymentOrderEvent
 from quotation_maps.models import Supplier, PurchaseOrder
-from .models import FiscalInvoice, PaymentInvoiceAllocation
+from ..models import FiscalInvoice, PaymentInvoiceAllocation
 
 
 @override_settings(ALLOWED_HOSTS=['testserver'], PAYMENT_ORDER_ADMIN_PCS=[])
