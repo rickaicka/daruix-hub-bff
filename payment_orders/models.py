@@ -250,3 +250,138 @@ class ConsolidatedPaymentOrder(models.Model):
             models.CheckConstraint(condition=models.Q(origin__in=['LEGACY', 'HUB'], source_id__gt=0),
                                    name='op_consolidated_source_valid'),
         ]
+
+
+class CentralPaymentOrderRequest(models.Model):
+    """Hub-specific authorship/idempotency, never a duplicate ledger.
+
+    The migration adds a physical FK from codconta to the shared ledger.
+    """
+    request_id = models.UUIDField(primary_key=True)
+    codconta = models.PositiveIntegerField(unique=True)
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT,
+                              related_name='central_payment_order_requests')
+    class Status(models.TextChoices):
+        PENDING = 'PENDING', 'Aguardando aprovação'
+        APPROVED = 'APPROVED', 'Aprovada'
+        REJECTED = 'REJECTED', 'Reprovada'
+
+    fingerprint = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+    workflow_status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING)
+    revision = models.PositiveIntegerField(default=1)
+    # Blank for older requests: never silently adopt an unverified ledger row.
+    ledger_fingerprint = models.CharField(max_length=64, blank=True, default='')
+    first_approved_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'payment_orders_central_order_request'
+        constraints = [
+            models.CheckConstraint(condition=models.Q(codconta__gt=0),
+                                   name='op_central_request_positive'),
+            models.CheckConstraint(condition=models.Q(fingerprint__regex=r'^[0-9a-f]{64}$'),
+                                   name='op_central_request_fingerprint'),
+            models.CheckConstraint(condition=models.Q(revision__gte=1), name='op_central_revision_positive'),
+            models.CheckConstraint(condition=models.Q(workflow_status__in=['PENDING', 'APPROVED', 'REJECTED']),
+                                   name='op_central_status_valid'),
+            models.CheckConstraint(condition=models.Q(ledger_fingerprint='') |
+                                   models.Q(ledger_fingerprint__regex=r'^[0-9a-f]{64}$'),
+                                   name='op_central_ledger_fingerprint'),
+            models.CheckConstraint(condition=~models.Q(workflow_status='APPROVED') |
+                                   models.Q(first_approved_at__isnull=False),
+                                   name='op_central_approval_timestamp'),
+        ]
+
+
+class CentralPaymentOrderEvent(models.Model):
+    """Append-only service audit for Hub-managed central orders."""
+    class Action(models.TextChoices):
+        CREATED = 'CREATED', 'Criação'
+        UPDATED = 'UPDATED', 'Edição'
+        APPROVED = 'APPROVED', 'Aprovação'
+        REJECTED = 'REJECTED', 'Reprovação'
+        SETTLED = 'SETTLED', 'Baixa de pagamento'
+
+    request = models.ForeignKey(CentralPaymentOrderRequest, on_delete=models.PROTECT,
+                                related_name='workflow_events')
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT,
+                              related_name='central_payment_order_events')
+    revision = models.PositiveIntegerField()
+    action = models.CharField(max_length=10, choices=Action.choices)
+    pc_before = models.CharField(max_length=50)
+    pc_after = models.CharField(max_length=50)
+    kind = models.CharField(max_length=10)
+    previous_status = models.CharField(max_length=10, blank=True)
+    status = models.CharField(max_length=10)
+    reason = models.TextField(blank=True)
+    changes = models.JSONField(default=dict)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'payment_orders_central_order_event'
+        ordering = ('-revision',)
+        constraints = [
+            models.UniqueConstraint(fields=['request', 'revision'], name='op_central_event_revision'),
+            models.CheckConstraint(condition=models.Q(revision__gte=1), name='op_central_event_positive'),
+        ]
+
+
+class CentralPaymentOrderSettlement(models.Model):
+    """One audited, idempotent recording of an actual payment; no second OP.
+
+    The event supplies author, request, revision, record timestamp and reason.
+    No bank instruction or payment execution is performed.
+    """
+    settlement_id = models.UUIDField(primary_key=True)
+    event = models.OneToOneField(CentralPaymentOrderEvent, on_delete=models.PROTECT,
+                                 related_name='settlement')
+    amount = models.DecimalField(max_digits=16, decimal_places=2)
+    paid_on = models.DateField()
+    fingerprint = models.CharField(max_length=64)
+
+    class Meta:
+        db_table = 'payment_orders_central_settlement'
+        constraints = [
+            models.CheckConstraint(condition=models.Q(amount__gt=0), name='op_central_settlement_positive'),
+            models.CheckConstraint(condition=models.Q(fingerprint__regex=r'^[0-9a-f]{64}$'),
+                                   name='op_central_settlement_fingerprint'),
+        ]
+
+
+class CentralPaymentOrderProof(models.Model):
+    """Audited evidence of a payment, staged before integral discharge.
+
+    Migration 0013 adds a physical FK to financeiro.payment_order_attachments.
+    The fingerprint protects the attachment metadata against silent changes.
+    """
+    upload_id = models.UUIDField(primary_key=True)
+    request = models.ForeignKey(CentralPaymentOrderRequest, on_delete=models.PROTECT,
+                                related_name='proofs')
+    settlement = models.ForeignKey(CentralPaymentOrderSettlement, on_delete=models.PROTECT,
+                                   related_name='proofs', null=True, blank=True)
+    amount = models.DecimalField(max_digits=16, decimal_places=2)
+    order_revision = models.PositiveIntegerField()
+    voided_at = models.DateTimeField(null=True, blank=True)
+    voided_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT,
+                                  related_name='voided_central_payment_order_proofs', null=True, blank=True)
+    void_reason = models.TextField(blank=True, default='')
+    attachment_id = models.PositiveBigIntegerField(unique=True)
+    uploader = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT,
+                                 related_name='central_payment_order_proofs')
+    attachment_fingerprint = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'payment_orders_central_proof'
+        constraints = [
+            models.CheckConstraint(condition=models.Q(attachment_id__gt=0), name='op_central_proof_positive'),
+            models.CheckConstraint(condition=models.Q(attachment_fingerprint__regex=r'^[0-9a-f]{64}$'),
+                                   name='op_central_proof_fingerprint'),
+            models.CheckConstraint(condition=models.Q(amount__gt=0), name='op_central_proof_amount_positive'),
+            models.CheckConstraint(condition=models.Q(order_revision__gte=1), name='op_central_proof_order_revision'),
+            models.CheckConstraint(
+                condition=(models.Q(voided_at__isnull=True, voided_by__isnull=True, void_reason='') |
+                           (models.Q(voided_at__isnull=False, voided_by__isnull=False, settlement__isnull=True)
+                            & ~models.Q(void_reason=''))),
+                name='op_central_proof_void_state'),
+        ]

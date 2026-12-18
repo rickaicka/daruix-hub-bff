@@ -1,4 +1,5 @@
 import json
+from django.conf import settings
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import transaction
 from django.db.models import Q
@@ -21,6 +22,7 @@ from .policy import (ADMIN, BOARD, HR, READ_ROLES, CREATE_ROLES, ADMIN_PC_ROLES,
                      APPROVAL_ROLES, can_see, can_edit, role_of, normalize_pc, operational_pc,
                      administrative_pc_codes)
 from .serializers import PaymentOrderSerializer, EventSerializer
+from .central_ledger_write import reject_old_write_during_pilot
 from .legacy_oc_catalog import list_legacy_purchase_orders
 from .fiscal_payments import (FiscalPaymentInput, create_batch, allocation_snapshot,
                               validate_linked_decision, CandidateQuery, candidates, candidate_data,
@@ -83,6 +85,7 @@ class PaymentOrderViewSet(ModelViewSet):
 
     def create(self, request, *args, **kwargs):
         require_role(request, CREATE_ROLES)
+        reject_old_write_during_pilot()
         return super().create(request, *args, **kwargs)
 
     @transaction.atomic
@@ -110,6 +113,7 @@ class PaymentOrderViewSet(ModelViewSet):
     @action(detail=False, methods=['post'], url_path='from-invoices')
     def from_invoices(self, request):
         require_role(request, CREATE_ROLES)
+        reject_old_write_during_pilot()
         serializer = FiscalPaymentInput(data=request.data)
         serializer.is_valid(raise_exception=True)
         ids, replay = create_batch(serializer.validated_data, request)
@@ -123,6 +127,7 @@ class PaymentOrderViewSet(ModelViewSet):
     @transaction.atomic
     def update(self, request, *args, **kwargs):
         role = require_role(request)
+        reject_old_write_during_pilot()
         obj = self._locked()
         if not can_edit(role, request.user.pk, obj):
             raise PermissionDenied('Edição não autorizada.')
@@ -146,6 +151,7 @@ class PaymentOrderViewSet(ModelViewSet):
     @transaction.atomic
     def destroy(self, request, *args, **kwargs):
         require_role(request, {ADMIN})
+        reject_old_write_during_pilot()
         obj = self._locked()
         if obj.invoice_allocations.exists():
             raise ValidationError('OP vinculada a notas fiscais. Revise os vínculos antes da exclusão.')
@@ -155,6 +161,7 @@ class PaymentOrderViewSet(ModelViewSet):
 
     def _decide(self, request, decision):
         require_role(request, APPROVAL_ROLES)
+        reject_old_write_during_pilot()
         with transaction.atomic():
             obj = self._locked()
             validate_linked_decision(obj, approve=decision == PaymentOrder.Status.APPROVED)
@@ -193,9 +200,10 @@ class PaymentOrderViewSet(ModelViewSet):
     @action(detail=False, methods=['get'], url_path='capabilities')
     def capabilities(self, request):
         role = require_role(request)
-        return Response({'create': role in CREATE_ROLES, 'approve': role in APPROVAL_ROLES,
-                         'reject': role in APPROVAL_ROLES, 'delete': role == ADMIN,
-                         'edit_approved': role == BOARD, 'administrative_pcs': role in ADMIN_PC_ROLES})
+        enabled = not settings.PAYMENT_ORDER_CENTRAL_WRITE_ENABLED
+        return Response({'create': enabled and role in CREATE_ROLES, 'approve': enabled and role in APPROVAL_ROLES,
+                         'reject': enabled and role in APPROVAL_ROLES, 'delete': enabled and role == ADMIN,
+                         'edit_approved': enabled and role == BOARD, 'administrative_pcs': role in ADMIN_PC_ROLES})
 
 
 LEGACY_FIELDS = ('CODCONTA', 'TIPO', 'pc', 'lancamentoTipo', 'AUT', 'statusD',

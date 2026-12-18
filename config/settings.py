@@ -398,3 +398,16 @@ ORDERS_LEGACY_API_URL = os.environ.get("ORDERS_LEGACY_API_URL", "")
 PAYMENT_ORDER_ADMIN_PCS = config_list("PAYMENT_ORDER_ADMIN_PCS")
 # Deliberate opt-in for isolated testing; does not redirect existing endpoints.
 PAYMENT_ORDER_CENTRAL_READ_ENABLED = config("PAYMENT_ORDER_CENTRAL_READ_ENABLED", default=False, cast=bool)
+# Pilot of central manual creation only; keep disabled outside isolated tests.
+PAYMENT_ORDER_CENTRAL_WRITE_ENABLED = config("PAYMENT_ORDER_CENTRAL_WRITE_ENABLED", default=False, cast=bool)
+
+# Separate opt-in for recording already executed payments. No payment
+# instruction or bank connection. Empty roles fail closed until agreed.
+PAYMENT_ORDER_CENTRAL_SETTLEMENT_ENABLED = config("PAYMENT_ORDER_CENTRAL_SETTLEMENT_ENABLED", default=False, cast=bool)
+PAYMENT_ORDER_CENTRAL_SETTLEMENT_ROLES = config_list("PAYMENT_ORDER_CENTRAL_SETTLEMENT_ROLES")
+
+# Private, persistent mount used by the Access import and new proof uploads.
+# Never place it in BASE_DIR, MEDIA_ROOT or any public web location.
+PAYMENT_ORDER_PRIVATE_ATTACHMENTS_ROOT = config("PAYMENT_ORDER_PRIVATE_ATTACHMENTS_ROOT", default="")
+PAYMENT_ORDER_CENTRAL_PROOF_READ_ENABLED = config("PAYMENT_ORDER_CENTRAL_PROOF_READ_ENABLED", default=False, cast=bool)
+PAYMENT_ORDER_CENTRAL_PROOF_UPLOAD_ENABLED = config("PAYMENT_ORDER_CENTRAL_PROOF_UPLOAD_ENABLED", default=False, cast=bool)

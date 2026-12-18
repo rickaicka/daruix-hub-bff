@@ -9,6 +9,7 @@ from decimal import Decimal
 from django.db import connection, transaction
 
 from .policy import ADMIN, ADMIN_PC_ROLES, READ_ROLES, administrative_pc_codes, can_see, normalize_pc
+from .central_payment_methods import ALL_FLAGS, selected_methods
 
 
 LEDGER = 'financeiro."T_LANÇAMENTOS"'
@@ -31,7 +32,7 @@ PC_SQL = """UPPER(BTRIM(COALESCE(l."pc", '')))"""
 KIND_SQL = """UPPER(BTRIM(COALESCE(l."lancamentoTipo", '')))"""
 TYPE_SQL = """UPPER(BTRIM(COALESCE(l."TIPO", '')))"""
 STATUS_SQL = """UPPER(BTRIM(COALESCE(l."statusD", '')))"""
-PROJECTION = ', '.join(f'l."{name}"' for name in FIELDS)
+PROJECTION = ', '.join(f'l."{name}"' for name in FIELDS + ALL_FLAGS)
 PROJECTION += f', (SELECT COUNT(*) FROM {ATTACHMENTS} a WHERE a.codconta = l."CODCONTA")'
 SEARCH_FIELDS = ('pc', 'LANÇAMENTO', 'ordemDeCompraNumero', 'notaFiscalNúmero', 'fornec', 'favorecido', 'centronome')
 
@@ -80,7 +81,8 @@ def _scalar(value):
 
 
 def _record(role, row):
-    raw = dict(zip(FIELDS, row[:-1]))
+    raw = dict(zip(FIELDS, row[:len(FIELDS)]))
+    flags = dict(zip(ALL_FLAGS, row[len(FIELDS):-1]))
     pc = normalize_pc(raw['pc'])
     kind = normalize_pc(raw['lancamentoTipo'])
     # Defense in depth against policy drift, without leaking restricted rows.
@@ -93,6 +95,7 @@ def _record(role, row):
         'kind': kind,
         'read_only': True,
         'attachment_count': row[-1],
+        'payment_methods': selected_methods(flags),
         'data': {name: _scalar(value) for name, value in raw.items()},
     }
 

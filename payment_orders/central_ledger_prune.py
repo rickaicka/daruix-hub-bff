@@ -16,13 +16,32 @@ from payment_orders.central_ledger_import import (
 
 def confirm_dependencies(cursor):
     # Refuse a live or evolved schema (including potential cascades/triggers).
+    requests = 'public.payment_orders_central_order_request'
+    proofs = 'public.payment_orders_central_proof'
     cursor.execute("""
-        SELECT conrelid = to_regclass(%s), confrelid = to_regclass(%s), confdeltype
+        SELECT to_regclass(%s) IS NOT NULL, to_regclass(%s) IS NOT NULL
+    """, [requests, proofs])
+    has_requests_table, has_proofs_table = cursor.fetchone()
+    cursor.execute("""
+        SELECT conrelid = to_regclass(%s), COALESCE(conrelid = to_regclass(%s), FALSE),
+               COALESCE(conrelid = to_regclass(%s), FALSE), confrelid = to_regclass(%s), confdeltype
         FROM pg_catalog.pg_constraint
         WHERE contype = 'f' AND confrelid IN (to_regclass(%s), to_regclass(%s))
-    """, [ATTACHMENTS, LEDGER, LEDGER, ATTACHMENTS])
-    require(cursor.fetchall() == [(True, True, 'r')],
+    """, [ATTACHMENTS, requests, proofs, LEDGER, LEDGER, ATTACHMENTS])
+    expected = [(True, False, False, True, 'r')]
+    if has_requests_table:
+        expected.append((False, True, False, True, 'r'))
+    if has_proofs_table:
+        expected.append((False, False, True, False, 'r'))
+    require(sorted(cursor.fetchall()) == sorted(expected),
             'Dependencias externas ou FK diferente do contrato original; recorte recusado.')
+    if has_requests_table:
+        cursor.execute(f'SELECT EXISTS (SELECT 1 FROM {requests})')
+        require(not cursor.fetchone()[0],
+                'Existem solicitacoes de OP central; recorte recusado.')
+    if has_proofs_table:
+        cursor.execute(f'SELECT EXISTS (SELECT 1 FROM {proofs})')
+        require(not cursor.fetchone()[0], 'Existem comprovantes de baixa do Hub; recorte recusado.')
     cursor.execute("""
         SELECT EXISTS (
             SELECT 1 FROM pg_catalog.pg_trigger
