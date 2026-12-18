@@ -27,8 +27,12 @@ Nunca vincular um frontend de producao a esta tabela ainda vazia.
   Text/Memo: varchar com os tamanhos do inventario e text. Access Date/Time:
   timestamp without time zone; manter o horario civil original, sem reinterpretar
   como UTC durante a importacao. O default de `dataDeEmissao` usa America/Sao_Paulo.
-* `pagador` e `VENCIMENTO` sao obrigatorios no inventario. Os defaults explicitos
-  foram reproduzidos. Regras adicionais de texto, listas de status, colacao,
+* O inventario declara `pagador` e `VENCIMENTO` obrigatorios. O preflight
+  da copia real confirmou pagadores historicos nulos; a migration 0009 permite
+  NULL em `pagador` para preservar o historico sem inventar valores.
+  `VENCIMENTO` continua NOT NULL. A obrigatoriedade do pagador para novas OPs
+  sera garantida na etapa de cutover, antes de habilitar gravacao operacional.
+  Os defaults explicitos foram reproduzidos. Regras adicionais de texto, listas de status, colacao,
   vinculos logicos e dados historicos fora das regras serao analisados no preflight
   da importacao; nao normalizar ou excluir valores automaticamente.
 * PK e oito indices auxiliares preservam os indices escalares sem redundancia.
@@ -78,6 +82,7 @@ historico inteiro e posicionar a sequencia corretamente.
 
 ## Rollback protegido
 
+O rollback da migration 0009 falha se houver pagadores nulos; nenhum dado e corrigido ou apagado.
 O rollback da migration 0008 e permitido apenas se as duas tabelas estiverem
 vazias. Ele obtem locks exclusivos, verifica a existencia de dados e remove
 os objetos sem CASCADE dentro da transacao. Se ja houver lancamentos ou anexos,

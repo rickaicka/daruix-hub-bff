@@ -119,7 +119,7 @@ class CentralLedgerSchemaTests(TestCase):
             self.assertEqual(tuple(columns), EXPECTED_COLUMNS)
             self.assertEqual(columns['CODCONTA'], ('integer', None, 32, 0, 'NO', 'ALWAYS'))
             self.assertEqual(columns['pagador'][:3], ('character varying', 20, None))
-            self.assertEqual(columns['pagador'][4], 'NO')
+            self.assertEqual(columns['pagador'][4], 'YES')
             self.assertEqual(columns['VENCIMENTO'][0], 'timestamp without time zone')
             self.assertEqual(columns['VENCIMENTO'][4], 'NO')
             for name in ('VALORD', 'VALORC', 'VALOR QUITADO', 'salarioTotal'):
@@ -153,9 +153,15 @@ class CentralLedgerSchemaTests(TestCase):
                 [123, 'Pagador ficticio', '2026-12-18'],
             )
 
-    def test_required_fields(self):
-        with self.assertRaises(IntegrityError), transaction.atomic(), connection.cursor() as cursor:
-            cursor.execute(f'INSERT INTO {LEDGER} ("VENCIMENTO") VALUES (%s)', ['2026-12-18'])
+    def test_preserve_historical_null_payer_and_require_due_date(self):
+        # The physical Access snapshot has legacy NULL payers despite Required.
+        # Preserve those values; operational validation is a separate cutover step.
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f'INSERT INTO {LEDGER} ("VENCIMENTO") VALUES (%s) RETURNING "pagador"',
+                ['2026-12-18'],
+            )
+            self.assertIsNone(cursor.fetchone()[0])
         with self.assertRaises(IntegrityError), transaction.atomic(), connection.cursor() as cursor:
             cursor.execute(f'INSERT INTO {LEDGER} ("pagador") VALUES (%s)', ['Pagador ficticio'])
 
