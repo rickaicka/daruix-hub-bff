@@ -22,6 +22,9 @@ from .policy import (ADMIN, BOARD, HR, READ_ROLES, CREATE_ROLES, ADMIN_PC_ROLES,
                      administrative_pc_codes)
 from .serializers import PaymentOrderSerializer, EventSerializer
 from .legacy_oc_catalog import list_legacy_purchase_orders
+from .fiscal_payments import (FiscalPaymentInput, create_batch, allocation_snapshot,
+                              validate_linked_decision, CandidateQuery, candidates, candidate_data,
+                              ScheduleInput, preview_schedule)
 
 
 class Pagination(PageNumberPagination):
@@ -88,6 +91,35 @@ class PaymentOrderViewSet(ModelViewSet):
         obj = serializer.save(created_by=self.request.user, kind='RH' if role == HR else 'COMUM')
         event(obj, self.request.user, 'CREATED')
 
+    @action(detail=False, methods=['post'], url_path='schedule-preview')
+    def schedule_preview(self, request):
+        require_role(request, CREATE_ROLES)
+        serializer = ScheduleInput(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        return Response(preview_schedule(serializer.validated_data))
+
+    @action(detail=False, methods=['get'], url_path='fiscal-candidates')
+    def fiscal_candidates(self, request):
+        require_role(request, CREATE_ROLES)
+        query = CandidateQuery(data={key: request.query_params.get(key)
+                                     for key in ('pc', 'supplier')})
+        query.is_valid(raise_exception=True)
+        page = self.paginate_queryset(candidates(**query.validated_data, user=request.user))
+        return self.get_paginated_response([candidate_data(nf) for nf in page])
+
+    @action(detail=False, methods=['post'], url_path='from-invoices')
+    def from_invoices(self, request):
+        require_role(request, CREATE_ROLES)
+        serializer = FiscalPaymentInput(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        ids, replay = create_batch(serializer.validated_data, request)
+        return Response({'order_ids': ids, 'replayed': replay},
+                        status=status.HTTP_200_OK if replay else status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['get'], url_path='invoice-allocations')
+    def invoice_allocations(self, request, pk=None):
+        return Response({'items': allocation_snapshot(self.get_object())})
+
     @transaction.atomic
     def update(self, request, *args, **kwargs):
         role = require_role(request)
@@ -96,6 +128,14 @@ class PaymentOrderViewSet(ModelViewSet):
             raise PermissionDenied('Edição não autorizada.')
         serializer = self.get_serializer(obj, data=request.data, partial=kwargs.get('partial', False))
         serializer.is_valid(raise_exception=True)
+        # Until financial reallocation is implemented, do not let the ordinary
+        # edit endpoint silently invalidate any existing invoice allocation.
+        if obj.invoice_allocations.exists() and any(
+            getattr(obj, name) != value
+            for name, value in serializer.validated_data.items()
+            if name not in {'description', 'notes'}
+        ):
+            raise ValidationError('OP vinculada a notas fiscais. Alteração financeira exige revisão dos vínculos.')
         before = snapshot(obj)
         obj = serializer.save()
         after = snapshot(obj)
@@ -107,6 +147,8 @@ class PaymentOrderViewSet(ModelViewSet):
     def destroy(self, request, *args, **kwargs):
         require_role(request, {ADMIN})
         obj = self._locked()
+        if obj.invoice_allocations.exists():
+            raise ValidationError('OP vinculada a notas fiscais. Revise os vínculos antes da exclusão.')
         event(obj, request.user, 'DELETED')
         obj.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
@@ -115,6 +157,7 @@ class PaymentOrderViewSet(ModelViewSet):
         require_role(request, APPROVAL_ROLES)
         with transaction.atomic():
             obj = self._locked()
+            validate_linked_decision(obj, approve=decision == PaymentOrder.Status.APPROVED)
             reason = serializers.CharField(required=False, allow_blank=True, max_length=5000)
             raw = request.data.get('reason', '')
             reason = reason.run_validation(raw)

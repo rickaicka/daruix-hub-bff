@@ -2,6 +2,7 @@ from django.test import SimpleTestCase
 from django.test import override_settings
 from rest_framework.test import APIRequestFactory
 from unittest.mock import patch
+from integrations.legacy_bridge.client import LegacyBridgeHttpError
 from .order_numbering import make_order_code, legacy_last_sequence
 from .integration_api import hub_purchase_orders
 
@@ -17,10 +18,18 @@ class OrderNumberingTests(SimpleTestCase):
                 make_order_code(pc, seq)
 
     @override_settings(OC_LEGACY_LAST_BY_PC={'PC26031': 2})
-    def test_legacy_baseline(self):
+    @patch('integrations.legacy_bridge.client.LegacyBridgeClient')
+    def test_legacy_baseline(self, bridge):
+        # Explicit overrides do not depend on the network or the Access database.
         self.assertEqual(legacy_last_sequence('PC26031'), 2)
-        with self.assertRaises(ValueError):
+        bridge.assert_not_called()
+
+        # Without an override, simulate the unavailable legacy baseline.
+        lookup = bridge.return_value.last_purchase_order_sequence
+        lookup.side_effect = LegacyBridgeHttpError('Bridge indisponível', status_code=503)
+        with self.assertRaisesRegex(ValueError, 'Não foi possível conciliar'):
             legacy_last_sequence('PC25017')
+        lookup.assert_called_once_with('PC25017')
 
 class IntegrationSecurityTests(SimpleTestCase):
     @override_settings(HUB_ORDERS_INTEGRATION_KEY='test-local-secret')

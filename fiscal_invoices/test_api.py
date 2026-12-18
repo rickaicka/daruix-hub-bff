@@ -60,3 +60,28 @@ class FiscalAPITests(SimpleTestCase):
         method.side_effect = None
         method.return_value = {'read_only': False}
         self.assertEqual(self.client_for().get(self.url, self.query).status_code, 503)
+
+    @patch('fiscal_invoices.extensions_views.LegacyBridgeClient')
+    def test_historical_endpoint(self, bridge):
+        bridge.return_value._request.return_value = dict(example_page(), order_source='HISTORY', order_sources=['HISTORY'], conflicting_fields=[])
+        url = '/api/fiscal-invoices/historical/'
+        self.assertIn(APIClient().get(url, self.query).status_code, (401, 403))
+        response = self.client_for().get(url, self.query)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['order_source'], 'HISTORY')
+        self.assertEqual(self.client_for().post(url, {}, format='json').status_code, 405)
+        bridge.return_value._request.side_effect = LegacyBridgeHttpError('private', status_code=409)
+        self.assertEqual(self.client_for().get(url, self.query).status_code, 409)
+
+    @patch('fiscal_invoices.extensions_views.LegacyBridgeClient')
+    def test_tax_rate_endpoint(self, bridge):
+        from .test_extensions_contract import rate_page
+        bridge.return_value._request.return_value = rate_page()
+        url = '/api/fiscal-invoices/tax-rates/'
+        query = {'pc': 'pc25017', 'reference_date': '2026-12-15'}
+        self.assertIn(APIClient().get(url, query).status_code, (401, 403))
+        response = self.client_for().get(url, query)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['iss']['rate'], '0.02')
+        self.assertEqual(self.client_for().get(url, {'pc': 'PC25017'}).status_code, 400)
+        self.assertEqual(self.client_for().post(url, {}, format='json').status_code, 405)

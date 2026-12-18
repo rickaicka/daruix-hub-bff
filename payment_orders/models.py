@@ -114,3 +114,139 @@ class PaymentOrderEvent(models.Model):
 
     class Meta:
         ordering = ('-id',)
+
+
+class PurchaseOrderPaymentResponsibility(models.Model):
+    """Explicit responsibility per Hub OC; absence means unconfirmed."""
+    class Kind(models.TextChoices):
+        DARUIX = 'DARUIX', 'Daruix'
+        CLIENT = 'CLIENT', 'Cliente'
+
+    purchase_order = models.OneToOneField('quotation_maps.PurchaseOrder', on_delete=models.PROTECT,
+                                          related_name='payment_responsibility')
+    responsibility = models.CharField(max_length=10, choices=Kind.choices)
+    confirmed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    confirmed_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [models.CheckConstraint(condition=models.Q(responsibility__in=['DARUIX', 'CLIENT']),
+                                              name='op_valid_oc_responsibility')]
+
+
+class PaymentCalendarDay(models.Model):
+    """Explicitly verified date; absence is not evidence of a working day."""
+    date = models.DateField(primary_key=True)
+    is_business_day = models.BooleanField()
+    confirmed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    confirmed_at = models.DateTimeField(auto_now=True)
+
+
+class FiscalPaymentBatch(models.Model):
+    """Idempotency record survives any later deletion of a requested OP."""
+    request_id = models.UUIDField(primary_key=True)
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    fingerprint = models.CharField(max_length=64)
+    order_ids = models.JSONField(default=list)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class PaymentHolidayYear(models.Model):
+    """Atomic annual snapshot, separate from manually confirmed exceptions."""
+    year = models.PositiveSmallIntegerField(primary_key=True)
+    holidays = models.JSONField()
+    source = models.CharField(max_length=40, default='BRASILAPI')
+    synced_at = models.DateTimeField()
+
+    class Meta:
+        constraints = [models.CheckConstraint(condition=models.Q(year__gte=2024, year__lte=2199),
+                                              name='op_holiday_year_range')]
+
+
+class PaymentPayerDefault(models.Model):
+    """A suggestion only: exactly one PC or client, never payment liability."""
+    pc = models.CharField(max_length=20, null=True, blank=True, unique=True)
+    party = models.OneToOneField('commercial.Party', on_delete=models.PROTECT, null=True, blank=True)
+    payer = models.ForeignKey(Payer, on_delete=models.PROTECT)
+    updated_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [models.CheckConstraint(
+            condition=(models.Q(pc__isnull=False, party__isnull=True) & ~models.Q(pc='')) |
+                      models.Q(pc__isnull=True, party__isnull=False),
+            name='op_payer_default_one_scope')]
+
+
+class LegacyOCResponsibilityConfirmation(models.Model):
+    """Append-only decision about a current legacy OC; not payment authorization."""
+    legacy_oc_code = models.PositiveIntegerField()
+    pc = models.CharField(max_length=20)
+    revision = models.PositiveIntegerField()
+    responsibility = models.CharField(max_length=10, choices=PurchaseOrderPaymentResponsibility.Kind.choices)
+    source_snapshot = models.JSONField()
+    source_fingerprint = models.CharField(max_length=64)
+    reason = models.TextField(max_length=2000)
+    confirmed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    confirmed_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['legacy_oc_code', 'revision'], name='op_legacy_oc_resp_revision'),
+            models.CheckConstraint(condition=models.Q(revision__gte=1, legacy_oc_code__gte=1), name='op_legacy_oc_resp_positive'),
+            models.CheckConstraint(condition=models.Q(responsibility__in=['DARUIX', 'CLIENT']), name='op_legacy_oc_resp_valid'),
+        ]
+
+
+class LegacyInvoiceBalanceConfirmation(models.Model):
+    """Append-only documentary reconciliation; never authorizes payment."""
+    legacy_invoice_id = models.PositiveIntegerField()
+    pc = models.CharField(max_length=20)
+    legacy_oc_code = models.PositiveIntegerField()
+    revision = models.PositiveIntegerField()
+    responsibility = models.ForeignKey(LegacyOCResponsibilityConfirmation, on_delete=models.PROTECT)
+    source_snapshot = models.JSONField()
+    source_fingerprint = models.CharField(max_length=64)
+    invoice_amount = models.DecimalField(max_digits=16, decimal_places=2)
+    previously_paid = models.DecimalField(max_digits=16, decimal_places=2)
+    hub_reserved_at_confirmation = models.DecimalField(max_digits=16, decimal_places=2)
+    reason = models.TextField(max_length=2000)
+    confirmed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    confirmed_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['legacy_invoice_id', 'revision'], name='op_legacy_nf_balance_revision'),
+            models.CheckConstraint(condition=models.Q(legacy_invoice_id__gte=1, legacy_oc_code__gte=1, revision__gte=1), name='op_legacy_nf_balance_positive'),
+            models.CheckConstraint(condition=models.Q(invoice_amount__gt=0, previously_paid__gte=0, hub_reserved_at_confirmation__gte=0, invoice_amount__gte=models.F('previously_paid') + models.F('hub_reserved_at_confirmation')), name='op_legacy_nf_balance_amounts'),
+        ]
+
+
+class PaymentConsolidationRun(models.Model):
+    """Successful full refresh of the read-only consultation mirror."""
+    reference_date = models.DateField(db_index=True)
+    started_at = models.DateTimeField()
+    finished_at = models.DateTimeField()
+    legacy_count = models.PositiveIntegerField()
+    hub_count = models.PositiveIntegerField()
+    legacy_scanned = models.PositiveIntegerField()
+
+
+class ConsolidatedPaymentOrder(models.Model):
+    """Derived consultation data, never a payable or an approval record."""
+    class Origin(models.TextChoices):
+        LEGACY = 'LEGACY', 'Access'
+        HUB = 'HUB', 'Hub'
+
+    origin = models.CharField(max_length=6, choices=Origin.choices)
+    source_id = models.PositiveBigIntegerField()
+    pc = models.CharField(max_length=255, blank=True, db_index=True)
+    kind = models.CharField(max_length=255, blank=True)
+    payload = models.JSONField()
+    run = models.ForeignKey(PaymentConsolidationRun, on_delete=models.PROTECT)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['origin', 'source_id'], name='op_consolidated_source_identity'),
+            models.CheckConstraint(condition=models.Q(origin__in=['LEGACY', 'HUB'], source_id__gt=0),
+                                   name='op_consolidated_source_valid'),
+        ]
